@@ -75,8 +75,19 @@ pub struct Snapshot {
     pub screen: Vec<u8>,
 }
 
+#[derive(Default)]
+struct DroppedRows(u64);
+
+impl vt100::Callbacks for DroppedRows {
+    fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, alternate_screen: bool) {
+        if !alternate_screen {
+            self.0 += 1;
+        }
+    }
+}
+
 struct State {
-    parser: vt100::Parser,
+    parser: vt100::Parser<DroppedRows>,
     status: TerminalStatus,
     output_seq: u64,
     last_output: Instant,
@@ -151,10 +162,11 @@ impl Terminal {
             is_conductor: AtomicBool::new(false),
             ask_lock: tokio::sync::Mutex::new(()),
             state: Mutex::new(State {
-                parser: vt100::Parser::new(
+                parser: vt100::Parser::new_with_callbacks(
                     to_nonzero(spec.size.rows),
                     to_nonzero(spec.size.cols),
                     SCROLLBACK,
+                    DroppedRows::default(),
                 ),
                 status: TerminalStatus::Running,
                 output_seq: 0,
@@ -295,6 +307,14 @@ impl Terminal {
         }
     }
 
+    pub fn line_mark(&self) -> u64 {
+        first_visible_line(&self.state.lock().unwrap().parser)
+    }
+
+    pub fn text_since(&self, mark: u64) -> String {
+        text_since(&mut self.state.lock().unwrap().parser, mark)
+    }
+
     pub fn resize(&self, size: TermSize) -> Result<()> {
         self.master.lock().unwrap().resize(PtySize {
             rows: size.rows,
@@ -346,6 +366,42 @@ impl Terminal {
     }
 }
 
+// lines are numbered from the first one the main screen ever showed, so a mark survives scrolling and the scrollback cap
+fn first_visible_line(parser: &vt100::Parser<DroppedRows>) -> u64 {
+    parser.callbacks().0 + parser.screen().scrollback_len() as u64
+}
+
+fn text_since(parser: &mut vt100::Parser<DroppedRows>, mark: u64) -> String {
+    let dropped = parser.callbacks().0;
+    let screen = parser.screen_mut();
+    let kept = screen.scrollback_len();
+    let first = usize::try_from(mark.saturating_sub(dropped)).map_or(kept, |n| n.min(kept));
+    let page = usize::from(screen.size().0.get());
+    let mut text = String::new();
+    let mut offset = kept - first;
+    while offset > 0 {
+        screen.set_scrollback(offset);
+        push_rows(screen, offset.min(page), &mut text);
+        offset = offset.saturating_sub(page);
+    }
+    screen.set_scrollback(0);
+    push_rows(screen, page, &mut text);
+    text
+}
+
+fn push_rows(screen: &vt100::Screen, count: usize, text: &mut String) {
+    for (i, row) in screen
+        .rows(0, screen.size().1.get())
+        .take(count)
+        .enumerate()
+    {
+        text.push_str(&row);
+        if !screen.row_wrapped(i as u16) {
+            text.push('\n');
+        }
+    }
+}
+
 impl Drop for Terminal {
     fn drop(&mut self) {
         let _ = self.kill();
@@ -355,6 +411,48 @@ impl Drop for Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parser(rows: u16, scrollback: usize) -> vt100::Parser<DroppedRows> {
+        vt100::Parser::new_with_callbacks(
+            to_nonzero(rows),
+            to_nonzero(10),
+            scrollback,
+            DroppedRows::default(),
+        )
+    }
+
+    #[test]
+    fn text_since_a_mark_keeps_rows_that_scrolled_off_and_joins_wrapped_ones() {
+        let mut p = parser(3, 100);
+        p.process(b"x\r\ny\r\nz\r\nold\r\n");
+        let mark = first_visible_line(&p);
+        p.process(b"0123456789abc\r\nb\r\nc");
+        assert_eq!(text_since(&mut p, mark), "z\nold\n0123456789abc\nb\nc\n");
+        assert_eq!(p.screen().contents(), "abc\nb\nc", "the view is left live");
+    }
+
+    #[test]
+    fn text_since_a_mark_is_bounded_by_the_scrollback_cap_and_survives_it() {
+        let mut p = parser(3, 2);
+        p.process(b"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8");
+        assert_eq!(text_since(&mut p, 0), "4\n5\n6\n7\n8\n");
+        let mark = first_visible_line(&p);
+        p.process(b"\r\n9\r\n10");
+        assert_eq!(text_since(&mut p, mark), "6\n7\n8\n9\n10\n");
+    }
+
+    #[test]
+    fn text_since_a_mark_follows_resizes_and_stops_at_the_alternate_screen() {
+        let mut p = parser(4, 100);
+        p.process(b"old\r\n");
+        let mark = first_visible_line(&p);
+        p.process(b"a\r\nb\r\nc");
+        p.set_size(to_nonzero(2), to_nonzero(10));
+        p.process(b"\r\nd");
+        assert_eq!(text_since(&mut p, mark), "old\na\nb\nc\nd\n");
+        p.process(b"\x1b[?1049hfull");
+        assert_eq!(text_since(&mut p, mark), "full\n\n");
+    }
 
     #[test]
     fn session_markers_and_tokens_are_not_inherited() {

@@ -32,6 +32,7 @@ pub async fn ask_terminal(
     let started = Instant::now();
 
     let before = term.activity();
+    let mark = term.line_mark();
     term.write(&wrap_prompt(prompt, before.wants_bracketed_paste))?;
     if wait_for_output_after(&term, before.output_seq, ECHO_WAIT).await {
         wait_for_settle(&term).await;
@@ -40,11 +41,10 @@ pub async fn ask_terminal(
     let submitted = submit(&term).await?;
     let (timed_out, exited) = wait_until_quiet(&term, submitted, &options).await;
 
-    let screen = term.screen(None).text;
     Ok(Answer {
         name: term.name.clone(),
-        answer: extract_answer(&screen, prompt),
-        screen,
+        answer: extract_answer(&term.text_since(mark), prompt),
+        screen: term.screen(None).text,
         elapsed_ms: started.elapsed().as_millis() as u64,
         timed_out,
         exited,

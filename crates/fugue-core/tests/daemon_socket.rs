@@ -554,6 +554,34 @@ async fn ask_waits_for_silence_and_returns_only_the_answer() {
 }
 
 #[tokio::test]
+async fn ask_keeps_the_start_of_an_answer_taller_than_the_screen() {
+    let (dir, mut c) = start_daemon().await;
+    spawn_info(
+        &mut c,
+        "Shell",
+        &["bash", "--norc", "--noprofile"],
+        dir.path(),
+    )
+    .await;
+    c.wait_for("Shell", "$").await;
+
+    let answer: Answer = serde_json::from_value(
+        c.call(ask_call("Shell", "seq 1 200", 1_000, Some(10_000)))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let expected: Vec<String> = (1..=200).map(|n| n.to_string()).collect();
+    let lines: Vec<&str> = answer.answer.lines().take(200).collect();
+    assert_eq!(lines, expected, "{}", answer.answer);
+    assert!(
+        answer.screen.lines().count() <= 40 && !answer.screen.contains("seq 1 200"),
+        "the screen stays the visible screen: {}",
+        answer.screen
+    );
+}
+
+#[tokio::test]
 async fn ask_gives_up_at_its_timeout() {
     let (dir, mut c) = start_daemon().await;
     spawn_info(

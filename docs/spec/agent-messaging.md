@@ -60,6 +60,10 @@ Nothing new is stored. Asks are not persisted; the terminal's scrollback is.
   non-zero with "terminal exited".
 - Two callers ask the same terminal at once: the second waits for the first
   (asks to one terminal are serialised).
+- The answer is taller than the terminal: ask reads it back from the
+  scrollback, which keeps 5,000 lines; beyond that only the last 5,000 lines
+  and the screen are returned. Programs on the alternate screen keep no
+  scrollback, so their answer is what the screen shows.
 - Long tasks: the caller tells the agent to report back with
   `fugue ask CALLER "result"` instead of waiting on the first ask.
 
