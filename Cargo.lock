@@ -988,6 +988,7 @@ dependencies = [
  "fugue-protocol",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

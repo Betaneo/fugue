@@ -1,3 +1,5 @@
+mod skills;
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -124,11 +126,40 @@ enum Cmd {
         about = "reusable job descriptions given to agents when they start"
     )]
     Role(RoleCmd),
+    #[command(subcommand, about = "teach agent clis how to use fugue")]
+    Skills(SkillsCmd),
     #[command(about = "promote or demote a conductor (people only, not agents)")]
     Conductor {
         target: String,
         #[arg(value_parser = ["on", "off"])]
         state: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillsCmd {
+    #[command(about = "print the guide agents receive")]
+    Show,
+    #[command(
+        about = "install the guide for agent clis (claude skill, AGENTS.md / GEMINI.md blocks)"
+    )]
+    Install {
+        #[arg(
+            long = "agent",
+            value_enum,
+            help = "only these agents [default: every agent installed here]"
+        )]
+        agents: Vec<skills::Agent>,
+        #[arg(
+            long,
+            help = "write even for agents whose config directory does not exist"
+        )]
+        force: bool,
+    },
+    #[command(about = "remove what install wrote, leaving the rest of each file alone")]
+    Uninstall {
+        #[arg(long = "agent", value_enum, help = "only these agents [default: all]")]
+        agents: Vec<skills::Agent>,
     },
 }
 
@@ -325,6 +356,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
         });
     }
 
+    if let Cmd::Skills(cmd) = cli.cmd {
+        return run_skills(cmd);
+    }
+
     let mut client = Client::connect(&socket)?;
     match cli.cmd {
         Cmd::Ping => {
@@ -476,6 +511,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let () = client.call(Call::Kill(Target { target }))?;
         }
         Cmd::Role(cmd) => return run_role(&mut client, cmd, cli.json),
+        Cmd::Skills(_) => unreachable!("skills run before connecting to the daemon"),
         Cmd::Conductor { target, state } => {
             let info: TerminalInfo = client.call(Call::SetConductor(ConductorParams {
                 target,
@@ -490,6 +526,41 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     "no longer a conductor"
                 }
             );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_skills(cmd: SkillsCmd) -> Result<ExitCode> {
+    let locations = skills::Locations::from_env()?;
+    let pick = |agents: Vec<skills::Agent>| {
+        if agents.is_empty() {
+            skills::ALL_AGENTS.to_vec()
+        } else {
+            agents
+        }
+    };
+    let outcomes = match cmd {
+        SkillsCmd::Show => {
+            print!("{}", skills::GUIDE);
+            return Ok(ExitCode::SUCCESS);
+        }
+        SkillsCmd::Install { agents, force } => {
+            let explicit = !agents.is_empty();
+            skills::install(&locations, &pick(agents), !(force || explicit))?
+        }
+        SkillsCmd::Uninstall { agents } => skills::uninstall(&locations, &pick(agents))?,
+    };
+    if outcomes.is_empty() {
+        println!("nothing to do");
+    }
+    for outcome in outcomes {
+        match outcome {
+            skills::Outcome::Written(path) => println!("wrote {}", path.display()),
+            skills::Outcome::Removed(path) => println!("removed fugue from {}", path.display()),
+            skills::Outcome::Skipped { agent, reason } => {
+                println!("skipped {agent:?}: {reason}")
+            }
         }
     }
     Ok(ExitCode::SUCCESS)

@@ -53,6 +53,18 @@ claude`). See
 [`docs/spec/agent-messaging.md`](docs/spec/agent-messaging.md) and
 [`docs/spec/teams.md`](docs/spec/teams.md) and [`docs/spec/roles.md`](docs/spec/roles.md).
 
+## Teach your agents
+
+```sh
+fugue skills install     # claude skill + AGENTS.md/GEMINI.md blocks for the clis you have
+fugue skills show        # what they will read
+fugue skills uninstall   # remove it again, leaving the rest of those files alone
+```
+
+With the guide installed, an agent inside Fugue finds `fugue` on its own:
+asked to "have Helper run a command", Claude Code loads the skill, calls
+`fugue ask Helper …` and reports the answer.
+
 ## Desktop app
 
 Needs the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/)
