@@ -72,6 +72,7 @@ export function App() {
   const [stack, setStack] = createSignal<string[]>([]);
   const [connections, setConnections] = createSignal<Connection[]>([]);
   const [roles, setRoles] = createSignal<RoleInfo[]>([]);
+  const [session, setSession] = createSignal(0);
   const [frames, setFrames] = createStore<Record<string, Frame>>(loadFrames());
   const [viewport, setViewport] = createSignal(loadViewport());
   const [hello, setHello] = createSignal<Hello | null>(null);
@@ -136,6 +137,8 @@ export function App() {
 
   const syncTerminals = async () => {
     try {
+      const current = await daemon.session();
+      if (current !== session()) setSession(current);
       const [list, links, roleList] = await Promise.all([daemon.list(), daemon.connections(), daemon.roles()]);
       setConnections(links);
       setRoles(roleList);
@@ -394,23 +397,27 @@ export function App() {
         >
           <Canvas viewport={viewport()} onViewportChange={changeViewport}>
             <ConnectionsLayer connections={connections()} frames={frames} />
-            <For each={order()}>
-              {(id) => (
-                <Show when={terminals[id] && frames[id]}>
-                  <TerminalNode
-                    info={terminals[id]}
-                    frame={frames[id]}
-                    zoom={viewport().zoom}
-                    layer={stack().indexOf(id) + 1}
-                    onFrameChange={(frame) => {
-                      setFrames(id, frame);
-                      persistFrames();
-                    }}
-                    onClose={() => close(id)}
-                    onFocus={() => bringToFront(id)}
-                    onHeaderMenu={(event) => openNodeMenu(id, event)}
-                  />
-                </Show>
+            <For each={[session()]}>
+              {() => (
+                <For each={order()}>
+                  {(id) => (
+                    <Show when={terminals[id] && frames[id]}>
+                      <TerminalNode
+                        info={terminals[id]}
+                        frame={frames[id]}
+                        zoom={viewport().zoom}
+                        layer={stack().indexOf(id) + 1}
+                        onFrameChange={(frame) => {
+                          setFrames(id, frame);
+                          persistFrames();
+                        }}
+                        onClose={() => close(id)}
+                        onFocus={() => bringToFront(id)}
+                        onHeaderMenu={(event) => openNodeMenu(id, event)}
+                      />
+                    </Show>
+                  )}
+                </For>
               )}
             </For>
           </Canvas>

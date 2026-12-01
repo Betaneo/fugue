@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -24,6 +24,7 @@ pub struct DaemonClient {
     pending: Arc<Pending>,
     subscribers: Arc<Subscribers>,
     next_id: AtomicU64,
+    alive: Arc<AtomicBool>,
     pub socket: PathBuf,
 }
 
@@ -42,14 +43,20 @@ impl DaemonClient {
             pending: Arc::default(),
             subscribers: Arc::default(),
             next_id: AtomicU64::new(1),
+            alive: Arc::new(AtomicBool::new(true)),
             socket,
         };
         tokio::spawn(route_messages(
             read,
             Arc::clone(&client.pending),
             Arc::clone(&client.subscribers),
+            Arc::clone(&client.alive),
         ));
         Ok(client)
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Relaxed)
     }
 
     pub async fn call(&self, method: &str, params: Option<Value>) -> Result<Value> {
@@ -96,7 +103,12 @@ impl DaemonClient {
     }
 }
 
-async fn route_messages(read: OwnedReadHalf, pending: Arc<Pending>, subscribers: Arc<Subscribers>) {
+async fn route_messages(
+    read: OwnedReadHalf,
+    pending: Arc<Pending>,
+    subscribers: Arc<Subscribers>,
+    alive: Arc<AtomicBool>,
+) {
     let mut lines = BufReader::new(read).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         match serde_json::from_str::<ServerMessage>(&line) {
@@ -113,7 +125,9 @@ async fn route_messages(read: OwnedReadHalf, pending: Arc<Pending>, subscribers:
             Err(e) => eprintln!("fugue-desktop: unreadable line from fugued: {e}"),
         }
     }
+    alive.store(false, Ordering::Relaxed);
     pending.lock().await.clear();
+    subscribers.lock().await.clear();
 }
 
 fn locate_daemon() -> PathBuf {

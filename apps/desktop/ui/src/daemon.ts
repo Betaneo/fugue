@@ -62,6 +62,7 @@ export const daemon = {
   disconnect: (a: string, b: string) => call<null>("disconnect", { a, b }),
   setConductor: (target: string, enabled: boolean) => call<TerminalInfo>("set_conductor", { target, enabled }),
   socket: () => invoke<string>("daemon_socket"),
+  session: () => invoke<number>("daemon_session"),
 
   attach(terminalId: string, onEvent: (event: TerminalEvent) => void): Promise<Attached> {
     const channel = new Channel<TerminalEvent>();
