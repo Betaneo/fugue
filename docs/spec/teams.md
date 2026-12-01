@@ -27,8 +27,6 @@ agent. `--dir` defaults to the conductor's directory. A taken name becomes
 
 The agent runs as the terminal's command through the user's login shell, so
 when the agent exits the person is left at a shell in the same place.
-(Not yet: today the agent is the terminal's process, so quitting it ends the
-terminal.)
 
 ### `fugue connect A B` / `fugue disconnect A B`
 

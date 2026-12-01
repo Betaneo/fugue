@@ -2,10 +2,11 @@ pub mod ask;
 pub mod daemon;
 pub mod roles;
 pub mod server;
+pub mod shell;
 pub mod store;
 pub mod terminal;
 
-pub use daemon::Daemon;
+pub use daemon::{Daemon, DaemonConfig};
 
 pub fn default_data_dir() -> std::path::PathBuf {
     std::env::var_os("XDG_DATA_HOME")

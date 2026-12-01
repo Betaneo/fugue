@@ -12,12 +12,20 @@ use serde_json::Value;
 use tokio::sync::broadcast;
 
 use crate::roles::{Role, RoleBook};
+use crate::shell::wrap_in_shell;
 use crate::store::{Store, TerminalRecord, order_pair};
 use crate::terminal::{Snapshot, SpawnSpec, TermEvent, Terminal};
+
+pub struct DaemonConfig {
+    pub socket_path: PathBuf,
+    pub cli_dir: Option<PathBuf>,
+    pub shell: PathBuf,
+}
 
 pub struct Daemon {
     socket_path: PathBuf,
     cli_dir: Option<PathBuf>,
+    shell: PathBuf,
     store: Mutex<Store>,
     terminals: Mutex<Vec<Arc<Terminal>>>,
     connections: Mutex<BTreeSet<(String, String)>>,
@@ -73,15 +81,11 @@ fn require_conductor(caller: &Terminal) -> Result<(), ErrorBody> {
 }
 
 impl Daemon {
-    pub fn new(
-        socket_path: PathBuf,
-        cli_dir: Option<PathBuf>,
-        store: Store,
-        roles: RoleBook,
-    ) -> Self {
+    pub fn new(config: DaemonConfig, store: Store, roles: RoleBook) -> Self {
         Self {
-            socket_path,
-            cli_dir,
+            socket_path: config.socket_path,
+            cli_dir: config.cli_dir,
+            shell: config.shell,
             store: Mutex::new(store),
             terminals: Mutex::new(Vec::new()),
             connections: Mutex::new(BTreeSet::new()),
@@ -563,6 +567,7 @@ impl Daemon {
             }
             None => (command.clone(), cwd.clone()),
         };
+        let program = wrap_in_shell(&self.shell, &program);
         Terminal::spawn(SpawnSpec {
             id,
             name,

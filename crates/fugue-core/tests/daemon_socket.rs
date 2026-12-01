@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use fugue_core::{Daemon, roles::RoleBook, server, store::Store};
+use fugue_core::{Daemon, DaemonConfig, roles::RoleBook, server, store::Store};
 use fugue_protocol::{
     Answer, AskParams, Attached, Call, CheckParams, ConductorParams, Connection, Event, EventKind,
     Link, Outcome, Peers, Request, ResizeParams, RoleAssignParams, RoleDeleteParams, RoleInfo,
@@ -110,12 +110,12 @@ async fn start_daemon() -> (tempfile::TempDir, Conn) {
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("run/fugue.sock");
     let roles = RoleBook::open(&dir.path().join("data")).unwrap();
-    let daemon = Arc::new(Daemon::new(
-        sock.clone(),
-        None,
-        Store::in_memory().unwrap(),
-        roles,
-    ));
+    let config = DaemonConfig {
+        socket_path: sock.clone(),
+        cli_dir: None,
+        shell: "/bin/sh".into(),
+    };
+    let daemon = Arc::new(Daemon::new(config, Store::in_memory().unwrap(), roles));
     let listener = server::bind(&sock).await.unwrap();
     tokio::spawn(server::serve(listener, daemon));
     let (r, w) = UnixStream::connect(&sock).await.unwrap().into_split();
@@ -198,13 +198,21 @@ async fn names_are_made_unique_and_exit_is_reported() {
     .unwrap();
     assert_eq!(second.name, "Fuga (2)");
 
+    for name in ["Fuga", "Fuga (2)"] {
+        c.call(Call::Send(SendParams {
+            target: name.into(),
+            data: b"exit 7\r".to_vec(),
+        }))
+        .await
+        .unwrap();
+    }
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let list: Vec<TerminalInfo> =
             serde_json::from_value(c.call(Call::List).await.unwrap()).unwrap();
         if list
             .iter()
-            .all(|t| t.status == TerminalStatus::Exited { code: Some(0) })
+            .all(|t| t.status == TerminalStatus::Exited { code: Some(7) })
         {
             break;
         }
@@ -232,10 +240,14 @@ async fn errors_are_reported_not_fatal() {
         .await;
     assert!(e.unwrap_err().contains("not a directory"));
 
-    let e = c
-        .call(spawn_call("x", &["/definitely/not/a/program"], dir.path()))
-        .await;
-    assert!(e.is_err());
+    c.call(spawn_call(
+        "Typo",
+        &["/definitely/not/a/program"],
+        dir.path(),
+    ))
+    .await
+    .expect("a missing program is reported inside the terminal's shell");
+    c.wait_for("Typo", "not found").await;
 
     c.w.write_all(b"{not json}\n").await.unwrap();
     let mut buf = String::new();
@@ -284,6 +296,14 @@ async fn attach_streams_snapshot_then_live_output_then_exit() {
     c.call(Call::Send(SendParams {
         target: "Ravel".into(),
         data: b"bye\r".to_vec(),
+    }))
+    .await
+    .unwrap();
+    c.collect_output_until("got:bye").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    c.call(Call::Send(SendParams {
+        target: "Ravel".into(),
+        data: b"exit 3\r".to_vec(),
     }))
     .await
     .unwrap();
@@ -563,15 +583,10 @@ async fn ask_pastes_when_the_program_asks_for_bracketed_paste() {
 #[tokio::test]
 async fn ask_notices_when_the_target_exits() {
     let (dir, mut c) = start_daemon().await;
-    spawn_info(
-        &mut c,
-        "Once",
-        &["sh", "-c", "read l; echo bye; exit 0"],
-        dir.path(),
-    )
-    .await;
+    spawn_info(&mut c, "Once", &[], dir.path()).await;
+    c.wait_for("Once", "$").await;
     let answer: Answer = serde_json::from_value(
-        c.call(ask_call("Once", "go", 2_000, Some(10_000)))
+        c.call(ask_call("Once", "exit", 2_000, Some(10_000)))
             .await
             .unwrap(),
     )
@@ -784,4 +799,57 @@ async fn role_rules_for_agents_and_deletion() {
         .unwrap()
         .count();
     assert_eq!(runs, 0, "forced deletion removes the run directories");
+}
+
+#[tokio::test]
+async fn a_shell_remains_when_the_agent_exits() {
+    let (dir, mut c) = start_daemon().await;
+    spawn_info(
+        &mut c,
+        "Agent",
+        &["sh", "-c", "echo agent-done"],
+        dir.path(),
+    )
+    .await;
+    c.wait_for("Agent", "agent-done").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    c.call(Call::Send(SendParams {
+        target: "Agent".into(),
+        data: b"echo still-$((40 + 2))\r".to_vec(),
+    }))
+    .await
+    .unwrap();
+    c.wait_for("Agent", "still-42").await;
+    let list: Vec<TerminalInfo> =
+        serde_json::from_value(c.call(Call::List).await.unwrap()).unwrap();
+    assert_eq!(list[0].status, TerminalStatus::Running);
+}
+
+#[tokio::test]
+async fn killing_a_terminal_also_stops_its_agent() {
+    let (dir, mut c) = start_daemon().await;
+    let marker = format!("{}", 30_000 + std::process::id() % 9_000);
+    spawn_info(&mut c, "Sleeper", &["sleep", &marker], dir.path()).await;
+    let running = || {
+        std::process::Command::new("pgrep")
+            .args(["-f", &format!("^sleep {marker}$")])
+            .status()
+            .unwrap()
+            .success()
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !running() {
+        assert!(Instant::now() < deadline, "the agent never started");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    c.call(Call::Kill(Target {
+        target: "Sleeper".into(),
+    }))
+    .await
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while running() {
+        assert!(Instant::now() < deadline, "the agent outlived its terminal");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }

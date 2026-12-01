@@ -332,9 +332,16 @@ impl Terminal {
     }
 
     pub fn kill(&self) -> Result<()> {
-        if self.is_running() {
-            self.child.lock().unwrap().kill()?;
+        if !self.is_running() {
+            return Ok(());
         }
+        if let Some(group) = self.master.lock().unwrap().process_group_leader()
+            && group > 0
+        {
+            // safety: kill with a negative pid signals a process group and has no memory effects
+            unsafe { libc::kill(-group, libc::SIGHUP) };
+        }
+        self.child.lock().unwrap().kill()?;
         Ok(())
     }
 }
