@@ -16,6 +16,34 @@ export type TerminalInfo = {
 
 export type RoleInfo = { id: string; name: string; prompt: string; used_by: string[] };
 
+export const NOTE_COLORS = ["yellow", "green", "blue", "pink", "purple", "gray"] as const;
+export type NoteColor = (typeof NOTE_COLORS)[number];
+
+export type NoteInfo = {
+  id: string;
+  name: string;
+  color: NoteColor;
+  fixed_name: boolean;
+  locked: boolean;
+  stack_id?: string | null;
+  stack?: string | null;
+  linked_file?: string | null;
+  updated_at: number;
+  updated_by: string | null;
+};
+
+export type StackInfo = {
+  id: string;
+  name: string;
+  note_ids: string[];
+};
+
+export type NoteText = {
+  note: NoteInfo;
+  content: string;
+  numbered: string;
+};
+
 export type Connection = { a: string; b: string };
 
 export type Hello = { protocol_version: number; daemon_version: string };
@@ -58,6 +86,19 @@ export const daemon = {
   connections: () => call<Connection[]>("connections"),
   roles: () => call<RoleInfo[]>("roles"),
   assignRole: (target: string, role: string | null) => call<TerminalInfo>("role_assign", { target, role }),
+  notes: () => call<NoteInfo[]>("notes"),
+  stacks: () => call<StackInfo[]>("stacks"),
+  noteCreate: (content = "", opts?: { name?: string; color?: NoteColor; stack?: string }) =>
+    call<NoteInfo>("note_create", { content, ...opts }),
+  noteImport: (path: string, copy = false) => call<NoteInfo>("note_import", { path, copy }),
+  noteRead: (name: string) => call<NoteText>("note_read", { name }),
+  noteWrite: (name: string, content: string) => call<NoteInfo>("note_write", { name, content }),
+  noteStyle: (name: string, style: { rename?: string; color?: NoteColor; locked?: boolean }) =>
+    call<NoteInfo>("note_style", { name, ...style }),
+  noteStack: (name: string, stack?: string) => call<NoteInfo>("note_stack", { name, stack }),
+  noteUnstack: (name: string) => call<NoteInfo>("note_unstack", { name }),
+  noteDelete: (name: string) => call<string[]>("note_delete", { name }),
+  noteDeleteStack: (stack: string) => call<string[]>("note_delete", { stack }),
   connect: (a: string, b: string) => call<null>("connect", { a, b }),
   disconnect: (a: string, b: string) => call<null>("disconnect", { a, b }),
   setConductor: (target: string, enabled: boolean) => call<TerminalInfo>("set_conductor", { target, enabled }),

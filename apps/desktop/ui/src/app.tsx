@@ -3,22 +3,30 @@ import { createStore, produce, reconcile } from "solid-js/store";
 import {
   BotIcon,
   CodeIcon,
+  FileTextIcon,
   IdCardIcon,
+  LayersIcon,
   LinkIcon,
   LocateIcon,
+  LockIcon,
+  PaletteIcon,
+  PencilIcon,
+  PlusIcon,
   ScanIcon,
   SparklesIcon,
   StickyNoteIcon,
   TerminalIcon,
   Trash2Icon,
   UnlinkIcon,
+  UnlockIcon,
 } from "lucide-solid";
 import { Canvas } from "./canvas";
 import { ConnectionsLayer } from "./connections-layer";
 import { CommandPrompt } from "./command-prompt";
-import { Connection, Hello, RoleInfo, TerminalInfo, daemon } from "./daemon";
+import { Connection, Hello, NOTE_COLORS, NoteInfo, RoleInfo, StackInfo, TerminalInfo, daemon } from "./daemon";
 import {
   DEFAULT_FRAME_SIZE,
+  DEFAULT_NOTE_SIZE,
   Frame,
   Viewport,
   clampZoom,
@@ -30,8 +38,11 @@ import {
 } from "./layout";
 import { ContextMenu, MenuEntry, OpenMenu } from "./menu";
 import { pickName } from "./names";
+import { NoteNode } from "./note-node";
 import { Sidebar } from "./sidebar";
+import { StackNode } from "./stack-node";
 import { TerminalNode } from "./terminal-node";
+import { TextPrompt, TextPromptConfig } from "./text-prompt";
 import { Titlebar } from "./titlebar";
 import { ZoomControls } from "./zoom-controls";
 
@@ -41,6 +52,7 @@ const SIDEBAR_KEY = "fugue.sidebar.v1";
 const FIT_PADDING = 48;
 
 type Point = { x: number; y: number };
+type CanvasTarget = { id: string; label: string; hint?: string };
 
 const PRESETS: { label: string; command: string[]; icon: () => JSX.Element }[] = [
   { label: "shell", command: [], icon: () => <TerminalIcon size={14} /> },
@@ -69,6 +81,9 @@ export function App() {
 
   const [terminals, setTerminals] = createStore<Record<string, TerminalInfo>>({});
   const [order, setOrder] = createSignal<string[]>([]);
+  const [notes, setNotes] = createStore<Record<string, NoteInfo>>({});
+  const [noteOrder, setNoteOrder] = createSignal<string[]>([]);
+  const [stacks, setStacks] = createSignal<StackInfo[]>([]);
   const [stack, setStack] = createSignal<string[]>([]);
   const [connections, setConnections] = createSignal<Connection[]>([]);
   const [roles, setRoles] = createSignal<RoleInfo[]>([]);
@@ -82,6 +97,7 @@ export function App() {
   const [sidebarOpen, setSidebarOpen] = createSignal(readSetting(SIDEBAR_KEY, "open") === "open");
   const [menu, setMenu] = createSignal<OpenMenu | null>(null);
   const [promptAt, setPromptAt] = createSignal<Point | null>(null);
+  const [textPrompt, setTextPrompt] = createSignal<TextPromptConfig | null>(null);
 
   const stageSize = () => ({
     width: stage?.clientWidth ?? window.innerWidth,
@@ -111,22 +127,22 @@ export function App() {
     return { x: (clientX - rect.left - x) / zoom, y: (clientY - rect.top - y) / zoom };
   };
 
-  const stageCenterInWorld = (): Point => {
+  const stageCenterInWorld = (size = DEFAULT_FRAME_SIZE): Point => {
     const { x, y, zoom } = viewport();
     const { width, height } = stageSize();
     return {
-      x: (width / 2 - x) / zoom - DEFAULT_FRAME_SIZE.width / 2,
-      y: (height / 2 - y) / zoom - DEFAULT_FRAME_SIZE.height / 2,
+      x: (width / 2 - x) / zoom - size.width / 2,
+      y: (height / 2 - y) / zoom - size.height / 2,
     };
   };
 
   const persistFrames = () => saveFrames({ ...frames });
 
-  const ensureFrame = (id: string, index: number, at?: Point) => {
+  const ensureFrame = (id: string, index: number, at?: Point, size = DEFAULT_FRAME_SIZE) => {
     if (frames[id]) return;
     const frame = at
-      ? { x: Math.round(at.x), y: Math.round(at.y), ...DEFAULT_FRAME_SIZE }
-      : placeNewFrame(viewport(), stageSize(), index);
+      ? { x: Math.round(at.x), y: Math.round(at.y), ...size }
+      : placeNewFrame(viewport(), stageSize(), index, size);
     setFrames(id, frame);
   };
 
@@ -135,13 +151,23 @@ export function App() {
     setStack((current) => [...current.filter((t) => t !== id), id]);
   };
 
-  const syncTerminals = async () => {
+  const unstackedNotes = () => noteOrder().filter((id) => notes[id] && !notes[id].stack_id);
+
+  const syncState = async () => {
     try {
       const current = await daemon.session();
       if (current !== session()) setSession(current);
-      const [list, links, roleList] = await Promise.all([daemon.list(), daemon.connections(), daemon.roles()]);
+      const [list, links, roleList, noteList, stackList] = await Promise.all([
+        daemon.list(),
+        daemon.connections(),
+        daemon.roles(),
+        daemon.notes(),
+        daemon.stacks(),
+      ]);
       setConnections(links);
       setRoles(roleList);
+      setStacks(stackList);
+
       const ids = list.map((t) => t.id);
       setTerminals(reconcile(Object.fromEntries(list.map((t) => [t.id, t]))));
       ids.forEach((id, index) => ensureFrame(id, index));
@@ -149,7 +175,23 @@ export function App() {
         const kept = current.filter((id) => ids.includes(id));
         return [...kept, ...ids.filter((id) => !kept.includes(id))];
       });
-      setFrames(produce((all) => Object.keys(all).forEach((id) => ids.includes(id) || delete all[id])));
+
+      const nIds = noteList.map((n) => n.id);
+      setNotes(reconcile(Object.fromEntries(noteList.map((n) => [n.id, n]))));
+      setNoteOrder((current) => {
+        const kept = current.filter((id) => nIds.includes(id));
+        return [...kept, ...nIds.filter((id) => !kept.includes(id))];
+      });
+
+      const looseNoteIds = noteList.filter((n) => !n.stack_id).map((n) => n.id);
+      const stackIds = stackList.map((s) => s.id);
+      looseNoteIds.forEach((id, index) => ensureFrame(id, ids.length + index, undefined, DEFAULT_NOTE_SIZE));
+      stackIds.forEach((id, index) =>
+        ensureFrame(id, ids.length + looseNoteIds.length + index, undefined, DEFAULT_NOTE_SIZE),
+      );
+
+      const activeFrameIds = new Set([...ids, ...looseNoteIds, ...stackIds]);
+      setFrames(produce((all) => Object.keys(all).forEach((id) => activeFrameIds.has(id) || delete all[id])));
       persistFrames();
       setProblem(null);
     } catch (e) {
@@ -173,6 +215,38 @@ export function App() {
     }
   };
 
+  const createNote = async (at?: Point, targetStack?: string) => {
+    try {
+      const info = await daemon.noteCreate("", { stack: targetStack });
+      const nodeId = info.stack_id ?? info.id;
+      ensureFrame(nodeId, order().length + unstackedNotes().length, at, DEFAULT_NOTE_SIZE);
+      persistFrames();
+      await syncState();
+      bringToFront(nodeId);
+    } catch (e) {
+      setProblem(String(e));
+    }
+  };
+
+  const openImportPrompt = (at?: Point) => {
+    setTextPrompt({
+      label: "import a .md or .txt file as a linked note",
+      placeholder: "~/path/to/notes.md",
+      onSubmit: async (path) => {
+        setTextPrompt(null);
+        try {
+          const info = await daemon.noteImport(path, false);
+          ensureFrame(info.id, order().length + unstackedNotes().length, at, DEFAULT_NOTE_SIZE);
+          persistFrames();
+          await syncState();
+          bringToFront(info.id);
+        } catch (e) {
+          setProblem(String(e));
+        }
+      },
+    });
+  };
+
   const close = async (id: string) => {
     try {
       await daemon.kill(id);
@@ -184,6 +258,14 @@ export function App() {
     setTerminals(produce((all) => delete all[id]));
     setFrames(produce((all) => delete all[id]));
     persistFrames();
+  };
+
+  const deleteNote = async (id: string) => {
+    await runAndSync(() => daemon.noteDelete(id));
+  };
+
+  const deleteStack = async (id: string) => {
+    await runAndSync(() => daemon.noteDeleteStack(id));
   };
 
   const locate = (id: string) => {
@@ -240,7 +322,8 @@ export function App() {
           label: "add",
           items: [
             { label: "terminal", icon: () => <TerminalIcon size={14} />, items: terminalEntries(at) },
-            { label: "note", icon: () => <StickyNoteIcon size={14} />, hint: "soon", disabled: true },
+            { label: "note", icon: () => <StickyNoteIcon size={14} />, action: () => createNote(at) },
+            { label: "import note…", icon: () => <FileTextIcon size={14} />, action: () => openImportPrompt(at) },
           ],
         },
         "separator",
@@ -257,6 +340,51 @@ export function App() {
         .map((c) => (c.a === id ? c.b : c.a)),
     );
 
+  const canvasTargets = (excludeId: string): CanvasTarget[] => {
+    const targets: CanvasTarget[] = [];
+    for (const id of order()) {
+      const t = terminals[id];
+      if (t && id !== excludeId) targets.push({ id, label: t.name });
+    }
+    for (const id of unstackedNotes()) {
+      const n = notes[id];
+      if (n && id !== excludeId) targets.push({ id, label: n.name, hint: "note" });
+    }
+    for (const s of stacks()) {
+      if (s.id !== excludeId) targets.push({ id: s.id, label: s.name, hint: "stack" });
+    }
+    return targets;
+  };
+
+  const connectionMenuEntries = (id: string): MenuEntry[] => {
+    const linked = neighbours(id);
+    const others = canvasTargets(id);
+    const connectable = others.filter((t) => !linked.has(t.id));
+    const connected = others.filter((t) => linked.has(t.id));
+    return [
+      {
+        label: "connect to",
+        icon: () => <LinkIcon size={14} />,
+        disabled: connectable.length === 0,
+        items: connectable.map((t) => ({
+          label: t.label,
+          hint: t.hint,
+          action: () => runAndSync(() => daemon.connect(id, t.id)),
+        })),
+      },
+      {
+        label: "disconnect from",
+        icon: () => <UnlinkIcon size={14} />,
+        disabled: connected.length === 0,
+        items: connected.map((t) => ({
+          label: t.label,
+          hint: t.hint,
+          action: () => runAndSync(() => daemon.disconnect(id, t.id)),
+        })),
+      },
+    ];
+  };
+
   const runAndSync = async (work: () => Promise<unknown>) => {
     try {
       await work();
@@ -264,18 +392,12 @@ export function App() {
     } catch (e) {
       setProblem(String(e));
     }
-    await syncTerminals();
+    await syncState();
   };
 
   const openNodeMenu = (id: string, event: MouseEvent) => {
     const info = terminals[id];
     if (!info) return;
-    const linked = neighbours(id);
-    const others = order()
-      .filter((other) => other !== id && terminals[other])
-      .map((other) => terminals[other]);
-    const connectable = others.filter((t) => !linked.has(t.id));
-    const connected = others.filter((t) => linked.has(t.id));
     setMenu({
       x: event.clientX,
       y: event.clientY,
@@ -304,18 +426,7 @@ export function App() {
             },
           ],
         },
-        {
-          label: "connect to",
-          icon: () => <LinkIcon size={14} />,
-          disabled: connectable.length === 0,
-          items: connectable.map((t) => ({ label: t.name, action: () => runAndSync(() => daemon.connect(id, t.id)) })),
-        },
-        {
-          label: "disconnect from",
-          icon: () => <UnlinkIcon size={14} />,
-          disabled: connected.length === 0,
-          items: connected.map((t) => ({ label: t.name, action: () => runAndSync(() => daemon.disconnect(id, t.id)) })),
-        },
+        ...connectionMenuEntries(id),
         { label: "copy name", action: () => navigator.clipboard?.writeText(info.name) },
         "separator",
         {
@@ -323,6 +434,125 @@ export function App() {
           icon: () => <Trash2Icon size={14} />,
           danger: true,
           action: () => close(id),
+        },
+      ],
+    });
+  };
+
+  const openNoteMenu = (note: NoteInfo, event: MouseEvent) => {
+    const existingStacks = stacks().filter((s) => s.id !== note.stack_id);
+    const stackEntries: MenuEntry[] = [
+      ...existingStacks.map((s) => ({
+        label: s.name,
+        action: () => runAndSync(() => daemon.noteStack(note.id, s.name)),
+      })),
+      ...(existingStacks.length ? (["separator"] as const) : []),
+      {
+        label: "new stack…",
+        icon: () => <PlusIcon size={14} />,
+        action: () =>
+          setTextPrompt({
+            label: `stack "${note.name}" into`,
+            placeholder: "stack name",
+            initial: note.name,
+            onSubmit: (stackName) => {
+              setTextPrompt(null);
+              runAndSync(() => daemon.noteStack(note.id, stackName));
+            },
+          }),
+      },
+    ];
+
+    setMenu({
+      x: event.clientX,
+      y: event.clientY,
+      entries: [
+        {
+          label: "center on canvas",
+          icon: () => <LocateIcon size={14} />,
+          action: () => locate(note.stack_id ?? note.id),
+        },
+        {
+          label: "rename…",
+          icon: () => <PencilIcon size={14} />,
+          action: () =>
+            setTextPrompt({
+              label: "rename note",
+              placeholder: note.name,
+              initial: note.name,
+              onSubmit: (rename) => {
+                setTextPrompt(null);
+                runAndSync(() => daemon.noteStyle(note.id, { rename }));
+              },
+            }),
+        },
+        {
+          label: "color",
+          icon: () => <PaletteIcon size={14} />,
+          hint: note.color,
+          items: NOTE_COLORS.map((color) => ({
+            label: color,
+            disabled: color === note.color,
+            action: () => runAndSync(() => daemon.noteStyle(note.id, { color })),
+          })),
+        },
+        {
+          label: note.locked ? "unlock" : "lock",
+          icon: () => (note.locked ? <UnlockIcon size={14} /> : <LockIcon size={14} />),
+          action: () => runAndSync(() => daemon.noteStyle(note.id, { locked: !note.locked })),
+        },
+        {
+          label: "stack into",
+          icon: () => <LayersIcon size={14} />,
+          items: stackEntries,
+        },
+        ...(note.stack_id
+          ? [
+              {
+                label: "unstack",
+                action: () => runAndSync(() => daemon.noteUnstack(note.id)),
+              } as MenuEntry,
+            ]
+          : connectionMenuEntries(note.id)),
+        { label: "copy name", action: () => navigator.clipboard?.writeText(note.name) },
+        "separator",
+        {
+          label: "delete note",
+          icon: () => <Trash2Icon size={14} />,
+          danger: true,
+          action: () => deleteNote(note.id),
+        },
+      ],
+    });
+  };
+
+  const openStackMenu = (s: StackInfo, event: MouseEvent, activeNote: NoteInfo | undefined) => {
+    setMenu({
+      x: event.clientX,
+      y: event.clientY,
+      entries: [
+        { label: "center on canvas", icon: () => <LocateIcon size={14} />, action: () => locate(s.id) },
+        {
+          label: "add note to stack",
+          icon: () => <PlusIcon size={14} />,
+          action: () => createNote(undefined, s.name),
+        },
+        ...(activeNote
+          ? [
+              {
+                label: `unstack "${activeNote.name}"`,
+                action: () => runAndSync(() => daemon.noteUnstack(activeNote.id)),
+              } as MenuEntry,
+            ]
+          : []),
+        ...connectionMenuEntries(s.id),
+        { label: "copy stack name", action: () => navigator.clipboard?.writeText(s.name) },
+        "separator",
+        {
+          label: "delete stack",
+          icon: () => <Trash2Icon size={14} />,
+          danger: true,
+          action: () => deleteStack(s.id),
         },
       ],
     });
@@ -344,18 +574,20 @@ export function App() {
     } catch (e) {
       setProblem(String(e));
     }
-    await syncTerminals();
+    await syncState();
   };
 
   onMount(() => {
     document.addEventListener("contextmenu", blockNativeMenu);
-    const timer = setInterval(syncTerminals, POLL_INTERVAL_MS);
+    const timer = setInterval(syncState, POLL_INTERVAL_MS);
     onCleanup(() => {
       clearInterval(timer);
       document.removeEventListener("contextmenu", blockNativeMenu);
     });
     connect();
   });
+
+  const isEmpty = () => order().length === 0 && noteOrder().length === 0 && stacks().length === 0;
 
   return (
     <div class="app">
@@ -367,6 +599,7 @@ export function App() {
           writeSetting(SIDEBAR_KEY, next ? "open" : "closed");
         }}
         onTerminalTool={openTerminalTool}
+        onNoteTool={() => createNote(stageCenterInWorld(DEFAULT_NOTE_SIZE))}
       />
 
       <div class="workspace">
@@ -374,6 +607,9 @@ export function App() {
           <Sidebar
             terminals={order()
               .map((id) => terminals[id])
+              .filter(Boolean)}
+            notes={noteOrder()
+              .map((id) => notes[id])
               .filter(Boolean)}
             hello={hello()}
             socket={socket()}
@@ -420,13 +656,58 @@ export function App() {
                 </For>
               )}
             </For>
+
+            <For each={unstackedNotes()}>
+              {(id) => (
+                <Show when={notes[id] && frames[id]}>
+                  <NoteNode
+                    info={notes[id]}
+                    frame={frames[id]}
+                    zoom={viewport().zoom}
+                    layer={stack().indexOf(id) + 1}
+                    onFrameChange={(frame) => {
+                      setFrames(id, frame);
+                      persistFrames();
+                    }}
+                    onDelete={() => deleteNote(id)}
+                    onFocus={() => bringToFront(id)}
+                    onSaved={syncState}
+                    onHeaderMenu={(event) => openNoteMenu(notes[id], event)}
+                  />
+                </Show>
+              )}
+            </For>
+
+            <For each={stacks()}>
+              {(s) => (
+                <Show when={frames[s.id]}>
+                  <StackNode
+                    stack={s}
+                    notes={s.note_ids.map((id) => notes[id]).filter(Boolean)}
+                    frame={frames[s.id]}
+                    zoom={viewport().zoom}
+                    layer={stack().indexOf(s.id) + 1}
+                    onFrameChange={(frame) => {
+                      setFrames(s.id, frame);
+                      persistFrames();
+                    }}
+                    onDelete={() => deleteStack(s.id)}
+                    onFocus={() => bringToFront(s.id)}
+                    onSaved={syncState}
+                    onHeaderMenu={(event, activeNote) => openStackMenu(s, event, activeNote)}
+                    onNoteMenu={(note, event) => openNoteMenu(note, event)}
+                  />
+                </Show>
+              )}
+            </For>
           </Canvas>
 
-          <Show when={order().length === 0}>
+          <Show when={isEmpty()}>
             <div class="empty">
               <p>an empty score.</p>
               <p class="hint">
-                right-click the canvas to add a voice, or run <code>fugue spawn Name -- cmd</code> in any terminal.
+                right-click the canvas to add a voice or note, or run <code>fugue spawn Name -- cmd</code> in any
+                terminal.
               </p>
             </div>
           </Show>
@@ -452,6 +733,10 @@ export function App() {
             }}
           />
         )}
+      </Show>
+
+      <Show when={textPrompt()}>
+        {(config) => <TextPrompt config={config()} onCancel={() => setTextPrompt(null)} />}
       </Show>
     </div>
   );

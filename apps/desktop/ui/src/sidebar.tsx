@@ -1,9 +1,10 @@
 import { For, Show, createMemo, createSignal } from "solid-js";
-import { FolderIcon, PlusIcon, SearchIcon } from "lucide-solid";
-import { Hello, TerminalInfo } from "./daemon";
+import { FolderIcon, LockIcon, PlusIcon, SearchIcon } from "lucide-solid";
+import { Hello, NoteInfo, TerminalInfo } from "./daemon";
 
 type SidebarProps = {
   terminals: TerminalInfo[];
+  notes: NoteInfo[];
   hello: Hello | null;
   socket: string;
   problem: string | null;
@@ -23,6 +24,12 @@ export function Sidebar(props: SidebarProps) {
     const needle = filter().trim().toLowerCase();
     if (!needle) return props.terminals;
     return props.terminals.filter((t) => `${t.name} ${describeCommand(t)}`.toLowerCase().includes(needle));
+  });
+
+  const visibleNotes = createMemo(() => {
+    const needle = filter().trim().toLowerCase();
+    if (!needle) return props.notes;
+    return props.notes.filter((n) => `${n.name} ${n.stack ?? ""}`.toLowerCase().includes(needle));
   });
 
   return (
@@ -47,7 +54,7 @@ export function Sidebar(props: SidebarProps) {
         <div class="sidebar-row active">
           <FolderIcon size={14} />
           <span class="row-label">default</span>
-          <span class="row-count">{props.terminals.length}</span>
+          <span class="row-count">{props.terminals.length + props.notes.length}</span>
         </div>
       </section>
 
@@ -60,6 +67,18 @@ export function Sidebar(props: SidebarProps) {
               <span class="row-label">{terminal.name}</span>
               {terminal.is_conductor && <span class="conductor-badge">conductor</span>}
               <span class="row-detail">{describeCommand(terminal)}</span>
+            </button>
+          )}
+        </For>
+
+        <h6 class="sidebar-subheading">notes</h6>
+        <For each={visibleNotes()} fallback={<p class="sidebar-empty">{filter() ? "no matches" : "no notes yet"}</p>}>
+          {(note) => (
+            <button class="sidebar-row" title="show on canvas" onClick={() => props.onLocate(note.stack_id ?? note.id)}>
+              <span class={`note-dot note-dot-${note.color}`} />
+              <span class="row-label">{note.name}</span>
+              {note.locked && <LockIcon size={11} class="row-lock" />}
+              <Show when={note.stack}>{(stack) => <span class="row-detail">{stack()}</span>}</Show>
             </button>
           )}
         </For>

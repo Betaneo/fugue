@@ -25,6 +25,7 @@ type TitlebarProps = {
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
   onTerminalTool: (anchor: DOMRect) => void;
+  onNoteTool: () => void;
 };
 
 const appWindow = () => getCurrentWindow();
@@ -39,7 +40,13 @@ export function Titlebar(props: TitlebarProps) {
       ready: true,
       onPick: (anchor) => props.onTerminalTool(anchor),
     },
-    { id: "note", title: "note (soon)", icon: () => <StickyNoteIcon size={16} />, ready: false },
+    {
+      id: "note",
+      title: "add note",
+      icon: () => <StickyNoteIcon size={16} />,
+      ready: true,
+      onPick: () => props.onNoteTool(),
+    },
     { id: "portal", title: "browser portal (soon)", icon: () => <GlobeIcon size={16} />, ready: false },
     { id: "text", title: "text (soon)", icon: () => <TypeIcon size={16} />, ready: false },
     { id: "draw", title: "draw (soon)", icon: () => <PencilIcon size={16} />, ready: false },

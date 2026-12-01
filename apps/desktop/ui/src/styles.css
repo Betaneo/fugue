@@ -687,3 +687,189 @@ code {
   left: auto;
   right: calc(100% + 2px);
 }
+
+.sidebar-subheading {
+  margin-top: 14px;
+}
+
+.row-lock {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.note-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.note-dot-yellow {
+  background: #e5c07b;
+}
+
+.note-dot-green {
+  background: #5fd4b6;
+}
+
+.note-dot-blue {
+  background: #7aa2f7;
+}
+
+.note-dot-pink {
+  background: #f28fad;
+}
+
+.note-dot-purple {
+  background: #b48ead;
+}
+
+.note-dot-gray {
+  background: #8b93a6;
+}
+
+.note-node {
+  --note-accent: #e5c07b;
+  background: color-mix(in srgb, var(--note-accent) 7%, #12151b);
+  border-color: color-mix(in srgb, var(--note-accent) 30%, var(--border));
+}
+
+.note-yellow {
+  --note-accent: #e5c07b;
+}
+
+.note-green {
+  --note-accent: #5fd4b6;
+}
+
+.note-blue {
+  --note-accent: #7aa2f7;
+}
+
+.note-pink {
+  --note-accent: #f28fad;
+}
+
+.note-purple {
+  --note-accent: #b48ead;
+}
+
+.note-gray {
+  --note-accent: #8b93a6;
+}
+
+.note-header {
+  background: color-mix(in srgb, var(--note-accent) 13%, var(--panel-raised));
+  border-bottom-color: color-mix(in srgb, var(--note-accent) 22%, var(--border));
+}
+
+.note-icon {
+  display: grid;
+  place-items: center;
+  color: var(--note-accent);
+  flex-shrink: 0;
+}
+
+.note-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.note-badge {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--note-accent) 18%, transparent);
+  color: var(--note-accent);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.note-editor {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  padding: 10px 12px;
+  border: 0;
+  outline: none;
+  resize: none;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.5;
+  user-select: text;
+}
+
+.note-editor:read-only {
+  opacity: 0.85;
+}
+
+.note-footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  border-top: 1px solid color-mix(in srgb, var(--note-accent) 16%, var(--border));
+  color: var(--muted);
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.note-linked {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--note-accent);
+  font-family: var(--font-mono);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  max-width: 45%;
+}
+
+.note-meta {
+  margin-left: auto;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.stack-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 6px 8px;
+  overflow-x: auto;
+  border-bottom: 1px solid color-mix(in srgb, var(--note-accent) 16%, var(--border));
+  background: color-mix(in srgb, var(--note-accent) 5%, var(--panel));
+  flex-shrink: 0;
+}
+
+.stack-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.stack-tab:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.stack-tab.active {
+  background: var(--panel-raised);
+  border-color: color-mix(in srgb, var(--note-accent) 35%, var(--border));
+  color: var(--text);
+}
