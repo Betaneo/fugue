@@ -53,6 +53,10 @@ async fn main() -> Result<()> {
         shell: shell::user_shell(),
     };
     let daemon = Arc::new(Daemon::new(config, store, roles));
+    let restored = daemon.restore();
+    if restored > 0 {
+        tracing::info!(count = restored, "restored terminals");
+    }
 
     let listener = server::bind(&args.socket).await?;
     tracing::info!(socket = %args.socket.display(), data = %args.data_dir.display(), "fugued listening");

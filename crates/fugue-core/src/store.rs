@@ -40,6 +40,13 @@ pub struct TerminalRecord {
     pub cwd: PathBuf,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct SavedTerminal {
+    pub record: TerminalRecord,
+    pub role: Option<String>,
+    pub is_conductor: bool,
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(dir) = path.parent() {
@@ -152,9 +159,9 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn live_terminals(&self) -> Result<Vec<TerminalRecord>> {
+    pub fn live_terminals(&self) -> Result<Vec<SavedTerminal>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, command, cwd FROM terminals \
+            "SELECT id, name, command, cwd, role, is_conductor FROM terminals \
              WHERE removed_at IS NULL ORDER BY created_at, rowid",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -163,15 +170,21 @@ impl Store {
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, bool>(5)?,
             ))
         })?;
         rows.map(|row| {
-            let (id, name, command, cwd) = row?;
-            Ok(TerminalRecord {
-                id,
-                name,
-                command: serde_json::from_str(&command)?,
-                cwd: cwd.into(),
+            let (id, name, command, cwd, role, is_conductor) = row?;
+            Ok(SavedTerminal {
+                record: TerminalRecord {
+                    id,
+                    name,
+                    command: serde_json::from_str(&command)?,
+                    cwd: cwd.into(),
+                },
+                role,
+                is_conductor,
             })
         })
         .collect()
@@ -185,6 +198,14 @@ pub fn order_pair<'a>(a: &'a str, b: &'a str) -> (&'a str, &'a str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn records(s: &Store) -> Vec<TerminalRecord> {
+        s.live_terminals()
+            .unwrap()
+            .into_iter()
+            .map(|t| t.record)
+            .collect()
+    }
 
     fn make_record(id: &str) -> TerminalRecord {
         TerminalRecord {
@@ -201,7 +222,7 @@ mod tests {
         s.insert_terminal(&make_record("a")).unwrap();
         s.insert_terminal(&make_record("b")).unwrap();
         s.mark_removed("a").unwrap();
-        assert_eq!(s.live_terminals().unwrap(), vec![make_record("b")]);
+        assert_eq!(records(&s), vec![make_record("b")]);
     }
 
     #[test]
@@ -213,7 +234,7 @@ mod tests {
             .insert_terminal(&make_record("a"))
             .unwrap();
         let s = Store::open(&path).unwrap();
-        assert_eq!(s.live_terminals().unwrap(), vec![make_record("a")]);
+        assert_eq!(records(&s), vec![make_record("a")]);
     }
 
     #[test]
@@ -246,14 +267,9 @@ mod tests {
         let s = Store::in_memory().unwrap();
         s.insert_terminal(&make_record("a")).unwrap();
         s.set_conductor("a", true).unwrap();
-        let flag: bool = s
-            .conn
-            .query_row(
-                "SELECT is_conductor FROM terminals WHERE id = 'a'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(flag);
+        s.set_role("a", Some("Reviewer")).unwrap();
+        let saved = &s.live_terminals().unwrap()[0];
+        assert!(saved.is_conductor);
+        assert_eq!(saved.role.as_deref(), Some("Reviewer"));
     }
 }

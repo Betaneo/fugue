@@ -853,3 +853,78 @@ async fn killing_a_terminal_also_stops_its_agent() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
+
+async fn start_persistent(dir: &tempfile::TempDir, tag: &str) -> (Arc<Daemon>, Conn) {
+    let sock = dir.path().join(format!("{tag}.sock"));
+    let config = DaemonConfig {
+        socket_path: sock.clone(),
+        cli_dir: None,
+        shell: "/bin/sh".into(),
+    };
+    let store = Store::open(&dir.path().join("state.db")).unwrap();
+    let roles = RoleBook::open(&dir.path().join("data")).unwrap();
+    let daemon = Arc::new(Daemon::new(config, store, roles));
+    daemon.restore();
+    let listener = server::bind(&sock).await.unwrap();
+    tokio::spawn(server::serve(listener, Arc::clone(&daemon)));
+    let (r, w) = UnixStream::connect(&sock).await.unwrap().into_split();
+    let conn = Conn {
+        r: BufReader::new(r),
+        w,
+        id: 0,
+        events: VecDeque::new(),
+    };
+    (daemon, conn)
+}
+
+#[tokio::test]
+async fn a_restarted_daemon_brings_its_terminals_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, mut c) = start_persistent(&dir, "first").await;
+    c.call(create_role("Reviewer", "review every diff"))
+        .await
+        .unwrap();
+    let lead = spawn_info(&mut c, "Lead", &["sleep", "300"], dir.path()).await;
+    let script = r#"echo "role=$FUGUE_ROLE"; sleep 300"#;
+    let rev: TerminalInfo = serde_json::from_value(
+        c.call(spawn_with_role(
+            "Rev",
+            &["sh", "-c", script],
+            dir.path(),
+            "Reviewer",
+        ))
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    spawn_info(&mut c, "Gone", &["sleep", "300"], dir.path()).await;
+    c.call(Call::Kill(Target {
+        target: "Gone".into(),
+    }))
+    .await
+    .unwrap();
+    c.call(Call::Connect(Link {
+        a: "Lead".into(),
+        b: "Rev".into(),
+    }))
+    .await
+    .unwrap();
+    c.call(conductor("Lead", true)).await.unwrap();
+    first.shutdown();
+
+    let (_second, mut c) = start_persistent(&dir, "second").await;
+    let list: Vec<TerminalInfo> =
+        serde_json::from_value(c.call(Call::List).await.unwrap()).unwrap();
+    let names: Vec<&str> = list.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["Lead", "Rev"], "removed terminals stay removed");
+    assert_eq!(list[0].id, lead.id, "terminals keep their identity");
+    assert!(list[0].is_conductor);
+    assert_eq!(list[1].id, rev.id);
+    assert_eq!(list[1].role.as_deref(), Some("Reviewer"));
+    assert!(list.iter().all(|t| t.status == TerminalStatus::Running));
+
+    let links: Vec<Connection> =
+        serde_json::from_value(c.call(Call::Connections).await.unwrap()).unwrap();
+    assert_eq!(links.len(), 1);
+    c.wait_for("Rev", "role=Reviewer").await;
+}

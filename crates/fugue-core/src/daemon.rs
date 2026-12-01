@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -91,6 +91,70 @@ impl Daemon {
             connections: Mutex::new(BTreeSet::new()),
             roles,
         }
+    }
+
+    pub fn restore(&self) -> usize {
+        let saved = self.store.lock().unwrap().live_terminals();
+        let saved = match saved {
+            Ok(saved) => saved,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read saved terminals");
+                return 0;
+            }
+        };
+
+        let mut restored = Vec::new();
+        for terminal in saved {
+            let record = terminal.record;
+            if !record.cwd.is_dir() {
+                tracing::warn!(name = %record.name, cwd = %record.cwd.display(), "not restoring a terminal whose directory is gone");
+                if let Err(e) = self.store.lock().unwrap().mark_removed(&record.id) {
+                    tracing::warn!(error = %e, "could not persist terminal removal");
+                }
+                continue;
+            }
+            let role = terminal.role.as_deref().and_then(|name| match self.roles.find(name) {
+                Ok(role) => Some(role),
+                Err(_) => {
+                    tracing::warn!(name = %record.name, role = name, "restoring without a role that no longer exists");
+                    self.persist_role(&record.id, None);
+                    None
+                }
+            });
+            match self.launch(
+                record.id.clone(),
+                record.name.clone(),
+                record.command,
+                record.cwd,
+                TermSize::default(),
+                role.as_ref(),
+            ) {
+                Ok(term) => {
+                    term.set_conductor(terminal.is_conductor);
+                    restored.push(term);
+                }
+                Err(e) => {
+                    tracing::warn!(name = %record.name, error = e.message, "could not restore terminal")
+                }
+            }
+        }
+
+        let ids: HashSet<&str> = restored.iter().map(|t| t.id.as_str()).collect();
+        let links = self.store.lock().unwrap().connections().unwrap_or_default();
+        {
+            let mut connections = self.connections.lock().unwrap();
+            for (a, b) in links {
+                if ids.contains(a.as_str()) && ids.contains(b.as_str()) {
+                    connections.insert((a, b));
+                } else if let Err(e) = self.store.lock().unwrap().delete_connection(&a, &b) {
+                    tracing::warn!(error = %e, "could not drop a stale connection");
+                }
+            }
+        }
+
+        let count = restored.len();
+        self.terminals.lock().unwrap().extend(restored);
+        count
     }
 
     pub fn handle(&self, caller: Option<&str>, call: Call) -> CallResult {
