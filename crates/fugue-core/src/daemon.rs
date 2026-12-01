@@ -27,6 +27,14 @@ fn error_body(code: ErrorCode, message: impl Into<String>) -> ErrorBody {
     }
 }
 
+fn expand_home(path: PathBuf) -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match (path.strip_prefix("~"), home) {
+        (Ok(rest), Some(home)) => home.join(rest),
+        _ => path,
+    }
+}
+
 fn encode_result<T: serde::Serialize>(v: T) -> CallResult {
     serde_json::to_value(v).map_err(|e| error_body(ErrorCode::Internal, e.to_string()))
 }
@@ -130,7 +138,7 @@ impl Daemon {
                 "terminal name must not be empty",
             ));
         }
-        let cwd = match p.cwd {
+        let cwd = match p.cwd.map(expand_home) {
             Some(dir) if dir.is_dir() => dir,
             Some(dir) => {
                 return Err(error_body(
@@ -205,5 +213,19 @@ impl Daemon {
         for t in self.terminals.lock().unwrap().drain(..) {
             let _ = t.kill();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_home_only_touches_a_leading_tilde() {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert_eq!(expand_home("~".into()), home);
+        assert_eq!(expand_home("~/dev".into()), home.join("dev"));
+        assert_eq!(expand_home("/tmp/~x".into()), PathBuf::from("/tmp/~x"));
+        assert_eq!(expand_home("~other".into()), PathBuf::from("~other"));
     }
 }
