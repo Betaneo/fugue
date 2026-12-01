@@ -1,0 +1,22 @@
+[package]
+name = "fugue-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Fugue desktop app: the canvas client of fugued"
+
+[lib]
+name = "fugue_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+anyhow = "1.0.105"
+fugue-protocol.workspace = true
+serde_json = "1.0.154"
+tauri = { version = "2.13", features = [] }
+tokio = { version = "1.54.1", features = ["rt", "net", "io-util", "sync", "time", "macros"] }
+
+[build-dependencies]
+tauri-build = { version = "2.6.3", features = [] }

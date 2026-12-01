@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "main window: core events and window basics only; everything else goes through fugue's own commands",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}
