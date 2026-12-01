@@ -168,6 +168,7 @@ export function TerminalNode(props: TerminalNodeProps) {
       >
         <span class="status-dot" classList={{ live: running() }} />
         <span class="node-name">{props.info.name}</span>
+        {props.info.is_conductor && <span class="conductor-badge">conductor</span>}
         <span class="node-command">{describeCommand(props.info)}</span>
         <button class="icon-button" title={running() ? "kill terminal" : "remove"} onClick={props.onClose}>
           ×

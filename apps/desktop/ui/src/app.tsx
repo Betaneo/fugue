@@ -1,9 +1,21 @@
 import { For, JSX, Show, createSignal, onCleanup, onMount } from "solid-js";
 import { createStore, produce, reconcile } from "solid-js/store";
-import { BotIcon, CodeIcon, LocateIcon, ScanIcon, StickyNoteIcon, TerminalIcon, Trash2Icon } from "lucide-solid";
+import {
+  BotIcon,
+  CodeIcon,
+  LinkIcon,
+  LocateIcon,
+  ScanIcon,
+  SparklesIcon,
+  StickyNoteIcon,
+  TerminalIcon,
+  Trash2Icon,
+  UnlinkIcon,
+} from "lucide-solid";
 import { Canvas } from "./canvas";
+import { ConnectionsLayer } from "./connections-layer";
 import { CommandPrompt } from "./command-prompt";
-import { Hello, TerminalInfo, daemon } from "./daemon";
+import { Connection, Hello, TerminalInfo, daemon } from "./daemon";
 import {
   DEFAULT_FRAME_SIZE,
   Frame,
@@ -57,6 +69,7 @@ export function App() {
   const [terminals, setTerminals] = createStore<Record<string, TerminalInfo>>({});
   const [order, setOrder] = createSignal<string[]>([]);
   const [stack, setStack] = createSignal<string[]>([]);
+  const [connections, setConnections] = createSignal<Connection[]>([]);
   const [frames, setFrames] = createStore<Record<string, Frame>>(loadFrames());
   const [viewport, setViewport] = createSignal(loadViewport());
   const [hello, setHello] = createSignal<Hello | null>(null);
@@ -121,7 +134,8 @@ export function App() {
 
   const syncTerminals = async () => {
     try {
-      const list = await daemon.list();
+      const [list, links] = await Promise.all([daemon.list(), daemon.connections()]);
+      setConnections(links);
       const ids = list.map((t) => t.id);
       setTerminals(reconcile(Object.fromEntries(list.map((t) => [t.id, t]))));
       ids.forEach((id, index) => ensureFrame(id, index));
@@ -230,14 +244,54 @@ export function App() {
     });
   };
 
+  const neighbours = (id: string) =>
+    new Set(
+      connections()
+        .filter((c) => c.a === id || c.b === id)
+        .map((c) => (c.a === id ? c.b : c.a)),
+    );
+
+  const runAndSync = async (work: () => Promise<unknown>) => {
+    try {
+      await work();
+      setProblem(null);
+    } catch (e) {
+      setProblem(String(e));
+    }
+    await syncTerminals();
+  };
+
   const openNodeMenu = (id: string, event: MouseEvent) => {
     const info = terminals[id];
     if (!info) return;
+    const linked = neighbours(id);
+    const others = order()
+      .filter((other) => other !== id && terminals[other])
+      .map((other) => terminals[other]);
+    const connectable = others.filter((t) => !linked.has(t.id));
+    const connected = others.filter((t) => linked.has(t.id));
     setMenu({
       x: event.clientX,
       y: event.clientY,
       entries: [
         { label: "center on canvas", icon: () => <LocateIcon size={14} />, action: () => locate(id) },
+        {
+          label: info.is_conductor ? "demote conductor" : "promote to conductor",
+          icon: () => <SparklesIcon size={14} />,
+          action: () => runAndSync(() => daemon.setConductor(id, !info.is_conductor)),
+        },
+        {
+          label: "connect to",
+          icon: () => <LinkIcon size={14} />,
+          disabled: connectable.length === 0,
+          items: connectable.map((t) => ({ label: t.name, action: () => runAndSync(() => daemon.connect(id, t.id)) })),
+        },
+        {
+          label: "disconnect from",
+          icon: () => <UnlinkIcon size={14} />,
+          disabled: connected.length === 0,
+          items: connected.map((t) => ({ label: t.name, action: () => runAndSync(() => daemon.disconnect(id, t.id)) })),
+        },
         { label: "copy name", action: () => navigator.clipboard?.writeText(info.name) },
         "separator",
         {
@@ -318,6 +372,7 @@ export function App() {
           }}
         >
           <Canvas viewport={viewport()} onViewportChange={changeViewport}>
+            <ConnectionsLayer connections={connections()} frames={frames} />
             <For each={order()}>
               {(id) => (
                 <Show when={terminals[id] && frames[id]}>

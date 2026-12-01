@@ -10,7 +10,10 @@ export type TerminalInfo = {
   command: string[];
   cwd: string;
   status: TerminalStatus;
+  is_conductor: boolean;
 };
+
+export type Connection = { a: string; b: string };
 
 export type Hello = { protocol_version: number; daemon_version: string };
 
@@ -48,6 +51,10 @@ export const daemon = {
   sendBinary: (target: string, binary: string) => call<null>("send", { target, data: btoa(binary) }),
   resize: (target: string, size: TermSize) => call<null>("resize", { target, size }),
   kill: (target: string) => call<null>("kill", { target }),
+  connections: () => call<Connection[]>("connections"),
+  connect: (a: string, b: string) => call<null>("connect", { a, b }),
+  disconnect: (a: string, b: string) => call<null>("disconnect", { a, b }),
+  setConductor: (target: string, enabled: boolean) => call<TerminalInfo>("set_conductor", { target, enabled }),
   socket: () => invoke<string>("daemon_socket"),
 
   attach(terminalId: string, onEvent: (event: TerminalEvent) => void): Promise<Attached> {

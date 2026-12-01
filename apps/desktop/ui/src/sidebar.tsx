@@ -58,6 +58,7 @@ export function Sidebar(props: SidebarProps) {
             <button class="sidebar-row" title="show on canvas" onClick={() => props.onLocate(terminal.id)}>
               <span class="status-dot" classList={{ live: terminal.status.state === "running" }} />
               <span class="row-label">{terminal.name}</span>
+              {terminal.is_conductor && <span class="conductor-badge">conductor</span>}
               <span class="row-detail">{describeCommand(terminal)}</span>
             </button>
           )}
