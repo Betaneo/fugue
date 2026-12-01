@@ -1,6 +1,6 @@
 # Roles
 
-Status: draft
+Status: implemented (global scope; workspace scope waits for workspaces)
 
 ## What it's for
 
@@ -31,6 +31,16 @@ mechanism that works:
    instruction file name the provider reads, and starts the agent there. The
    file wraps the prompt with a short note giving the real project directory
    and telling the agent to work there.
+
+### What we measured
+
+Validated with real agents on 2026-12-01: Claude Code received a role
+through its prompt-file flag and answered from it while running in the
+project; Antigravity read the same role from the run directory. Both
+answered within one ask.
+
+Terminals started with a role also get `FUGUE_ROLE` (the role's name) and
+`FUGUE_ROLE_FILE` (the rendered prompt), so shells and scripts can read it.
 
 ## Data
 

@@ -47,9 +47,11 @@ target/debug/fugue list
 Inside a Fugue terminal, `fugue` knows who is calling: `list` shows what you
 can reach, `ask` types a prompt into a connected terminal and waits until it
 has been quiet for a moment, then prints only the answer. A conductor can
-`recruit`, `connect`, `disconnect` and `dismiss`. See
+`recruit`, `connect`, `disconnect` and `dismiss`, and give agents a role
+(`fugue role create Reviewer "..."`, `fugue recruit Rev --role Reviewer --
+claude`). See
 [`docs/spec/agent-messaging.md`](docs/spec/agent-messaging.md) and
-[`docs/spec/teams.md`](docs/spec/teams.md).
+[`docs/spec/teams.md`](docs/spec/teams.md) and [`docs/spec/roles.md`](docs/spec/roles.md).
 
 ## Desktop app
 
