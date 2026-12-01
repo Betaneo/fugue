@@ -939,6 +939,136 @@ async fn a_restarted_daemon_brings_its_terminals_back() {
     c.wait_for("Rev", "role=Reviewer").await;
 }
 
+struct Fugued(std::process::Child);
+
+impl Fugued {
+    fn start(data: &std::path::Path, sock: &std::path::Path) -> Self {
+        let child = std::process::Command::new(env!("CARGO_BIN_EXE_fugued"))
+            .arg("--data-dir")
+            .arg(data)
+            .arg("--socket")
+            .arg(sock)
+            .env("SHELL", "/bin/sh")
+            .env("HOME", data)
+            .env("FUGUE_LOG", "warn")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        Self(child)
+    }
+
+    async fn wait_for_exit(&mut self) -> Option<(std::process::ExitStatus, String)> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                let mut stderr = String::new();
+                std::io::Read::read_to_string(&mut self.0.stderr.take().unwrap(), &mut stderr)
+                    .unwrap();
+                return Some((status, stderr));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        None
+    }
+}
+
+impl Drop for Fugued {
+    fn drop(&mut self) {
+        if let Ok(None) = self.0.try_wait() {
+            // safety: the child is not reaped yet, so its pid still names it
+            unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
+            let _ = self.0.wait();
+        }
+    }
+}
+
+async fn connect(sock: &std::path::Path) -> Conn {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(stream) = UnixStream::connect(sock).await {
+            let (r, w) = stream.into_split();
+            return Conn {
+                r: BufReader::new(r),
+                w,
+                id: 0,
+                events: VecDeque::new(),
+            };
+        }
+        assert!(Instant::now() < deadline, "no daemon at {}", sock.display());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_second_daemon_on_the_same_data_refuses_before_restoring() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let starts = dir.path().join("starts");
+    let _first = Fugued::start(&data, &dir.path().join("first.sock"));
+    let mut c = connect(&dir.path().join("first.sock")).await;
+    let script = format!("echo start >> {}; sleep 300", starts.display());
+    spawn_info(&mut c, "Agent", &["sh", "-c", &script], dir.path()).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !starts.exists() {
+        assert!(Instant::now() < deadline, "the agent never started");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let mut second = Fugued::start(&data, &dir.path().join("second.sock"));
+    let exit = second.wait_for_exit().await;
+    let started = std::fs::read_to_string(&starts).unwrap();
+    let (status, stderr) =
+        exit.unwrap_or_else(|| panic!("the second daemon kept running; agent starts:\n{started}"));
+    assert!(!status.success());
+    assert!(
+        stderr.contains("already using") && stderr.contains(&*data.to_string_lossy()),
+        "{stderr}"
+    );
+    assert_eq!(started, "start\n", "the saved agent was launched again");
+    let list: Vec<TerminalInfo> =
+        serde_json::from_value(c.call(Call::List).await.unwrap()).unwrap();
+    assert_eq!(list[0].status, TerminalStatus::Running);
+}
+
+#[tokio::test]
+async fn a_daemon_that_cannot_bind_restores_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let sock = dir.path().join("fugue.sock");
+    let rev: TerminalInfo = {
+        let _daemon = Fugued::start(&data, &sock);
+        let mut c = connect(&sock).await;
+        c.call(create_role("Reviewer", "review every diff"))
+            .await
+            .unwrap();
+        serde_json::from_value(
+            c.call(spawn_with_role(
+                "Rev",
+                &["sleep", "300"],
+                dir.path(),
+                "Reviewer",
+            ))
+            .await
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let kept = data.join("role-runs").join(&rev.id).join("kept");
+    std::fs::write(&kept, "").unwrap();
+
+    let _occupant = server::bind(&sock).await.unwrap();
+    let mut refused = Fugued::start(&data, &sock);
+    let (status, stderr) = refused
+        .wait_for_exit()
+        .await
+        .expect("a daemon without its socket exits");
+    assert!(!status.success());
+    assert!(stderr.contains("already listening"), "{stderr}");
+    assert!(kept.exists(), "the saved agent was prepared for a relaunch");
+}
+
 #[tokio::test]
 async fn agents_reach_connected_and_chained_notes_and_respect_locks() {
     let (dir, mut c) = start_daemon().await;
