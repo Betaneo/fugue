@@ -81,18 +81,17 @@ typescript (desktop ui):
 
 ## commits
 
-conventional commits, in english, lowercase:
+conventional commits, in english, lowercase, **single line only** (no body):
 
 ```
 <type>(<scope>): <subject>
-
-<optional body: why the change was made, wrapped at 72 columns>
 ```
 
 - types: `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`,
   `ci`, `chore`, `revert`. append `!` for breaking changes.
 - scopes: `protocol`, `core`, `cli`, `desktop`, `spec`, `deps`, `repo`.
 - subject: imperative, lowercase, no trailing period, at most 72 characters.
+- no multi-line body paragraphs; the hook and ci reject them.
 - one logical change per commit; tests and code for it go together.
 - never add `co-authored-by` trailers, "generated with" lines, or any ai/tool
   attribution, in commits, pull requests, code, docs or anywhere else.

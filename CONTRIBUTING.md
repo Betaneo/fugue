@@ -41,9 +41,10 @@ end over a real socket in `crates/fugue-core/tests/`.
 
 ## Commits
 
-Conventional commits, lowercase, in English, at most 72 characters in the
-subject: `feat(core): …`, `fix(desktop): …`, `docs(spec): …`. No
-co-authored-by trailers or tool attribution. The hook and CI enforce this.
+Conventional commits, lowercase, in English, single line only (no body), at
+most 72 characters in the subject: `feat(core): …`, `fix(desktop): …`,
+`docs(spec): …`. No co-authored-by trailers or tool attribution. The hook and
+CI enforce this.
 
 ## Releasing
 

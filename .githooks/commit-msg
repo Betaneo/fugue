@@ -17,6 +17,9 @@ echo "$subject" | grep -Eq "^($types)(\([a-z0-9-]+\))?!?: [a-z0-9].*[^.]$" \
 
 [ "${#subject}" -le 72 ] || fail "subject is longer than 72 characters"
 
+lines=$(grep -v '^#' "$msg_file" | awk 'NF { count++ } END { print count + 0 }')
+[ "$lines" -eq 1 ] || fail "commit message must be a single line (no body)"
+
 if grep -v '^#' "$msg_file" | grep -Eiq '^co-authored-by:|generated with|🤖'; then
     fail "attribution trailers are not allowed"
 fi
