@@ -87,6 +87,11 @@ export function TerminalNode(props: TerminalNodeProps) {
     const apply = (event: TerminalEvent) => {
       if (event.event === "output") {
         term.write(decodeBase64(event.data));
+      } else if (event.event === "replaced") {
+        ready = false;
+        term.reset();
+        lastSize = { rows: 0, cols: 0 };
+        attach();
       } else {
         setRunning(false);
         term.write(`\r\n\x1b[2m[process exited${event.code === null ? "" : ` with ${event.code}`}]\x1b[0m\r\n`);
@@ -169,6 +174,7 @@ export function TerminalNode(props: TerminalNodeProps) {
         <span class="status-dot" classList={{ live: running() }} />
         <span class="node-name">{props.info.name}</span>
         {props.info.is_conductor && <span class="conductor-badge">conductor</span>}
+        {props.info.role && <span class="role-badge">{props.info.role}</span>}
         <span class="node-command">{describeCommand(props.info)}</span>
         <button class="icon-button" title={running() ? "kill terminal" : "remove"} onClick={props.onClose}>
           ×

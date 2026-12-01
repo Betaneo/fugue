@@ -11,7 +11,10 @@ export type TerminalInfo = {
   cwd: string;
   status: TerminalStatus;
   is_conductor: boolean;
+  role: string | null;
 };
+
+export type RoleInfo = { id: string; name: string; prompt: string; used_by: string[] };
 
 export type Connection = { a: string; b: string };
 
@@ -21,7 +24,8 @@ export type Attached = { info: TerminalInfo; size: TermSize; snapshot: string };
 
 export type TerminalEvent =
   | { terminal: string; event: "output"; data: string }
-  | { terminal: string; event: "exited"; code: number | null };
+  | { terminal: string; event: "exited"; code: number | null }
+  | { terminal: string; event: "replaced" };
 
 const encoder = new TextEncoder();
 
@@ -52,6 +56,8 @@ export const daemon = {
   resize: (target: string, size: TermSize) => call<null>("resize", { target, size }),
   kill: (target: string) => call<null>("kill", { target }),
   connections: () => call<Connection[]>("connections"),
+  roles: () => call<RoleInfo[]>("roles"),
+  assignRole: (target: string, role: string | null) => call<TerminalInfo>("role_assign", { target, role }),
   connect: (a: string, b: string) => call<null>("connect", { a, b }),
   disconnect: (a: string, b: string) => call<null>("disconnect", { a, b }),
   setConductor: (target: string, enabled: boolean) => call<TerminalInfo>("set_conductor", { target, enabled }),

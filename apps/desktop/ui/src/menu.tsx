@@ -19,8 +19,15 @@ const MENU_WIDTH = 220;
 const EDGE = 8;
 
 function MenuPanel(props: { entries: MenuEntry[]; onClose: () => void; nested?: boolean }) {
+  let panel!: HTMLDivElement;
+  const [flipped, setFlipped] = createSignal(false);
+
+  onMount(() => {
+    if (props.nested && panel.getBoundingClientRect().right > window.innerWidth - EDGE) setFlipped(true);
+  });
+
   return (
-    <div class="menu-panel" classList={{ nested: props.nested }} role="menu">
+    <div ref={panel} class="menu-panel" classList={{ nested: props.nested, flipped: flipped() }} role="menu">
       <For each={props.entries}>
         {(entry) =>
           entry === "separator" ? (

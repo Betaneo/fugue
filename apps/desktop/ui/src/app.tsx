@@ -3,6 +3,7 @@ import { createStore, produce, reconcile } from "solid-js/store";
 import {
   BotIcon,
   CodeIcon,
+  IdCardIcon,
   LinkIcon,
   LocateIcon,
   ScanIcon,
@@ -15,7 +16,7 @@ import {
 import { Canvas } from "./canvas";
 import { ConnectionsLayer } from "./connections-layer";
 import { CommandPrompt } from "./command-prompt";
-import { Connection, Hello, TerminalInfo, daemon } from "./daemon";
+import { Connection, Hello, RoleInfo, TerminalInfo, daemon } from "./daemon";
 import {
   DEFAULT_FRAME_SIZE,
   Frame,
@@ -70,6 +71,7 @@ export function App() {
   const [order, setOrder] = createSignal<string[]>([]);
   const [stack, setStack] = createSignal<string[]>([]);
   const [connections, setConnections] = createSignal<Connection[]>([]);
+  const [roles, setRoles] = createSignal<RoleInfo[]>([]);
   const [frames, setFrames] = createStore<Record<string, Frame>>(loadFrames());
   const [viewport, setViewport] = createSignal(loadViewport());
   const [hello, setHello] = createSignal<Hello | null>(null);
@@ -134,8 +136,9 @@ export function App() {
 
   const syncTerminals = async () => {
     try {
-      const [list, links] = await Promise.all([daemon.list(), daemon.connections()]);
+      const [list, links, roleList] = await Promise.all([daemon.list(), daemon.connections(), daemon.roles()]);
       setConnections(links);
+      setRoles(roleList);
       const ids = list.map((t) => t.id);
       setTerminals(reconcile(Object.fromEntries(list.map((t) => [t.id, t]))));
       ids.forEach((id, index) => ensureFrame(id, index));
@@ -279,6 +282,24 @@ export function App() {
           label: info.is_conductor ? "demote conductor" : "promote to conductor",
           icon: () => <SparklesIcon size={14} />,
           action: () => runAndSync(() => daemon.setConductor(id, !info.is_conductor)),
+        },
+        {
+          label: "role",
+          icon: () => <IdCardIcon size={14} />,
+          hint: info.role ?? undefined,
+          items: [
+            ...roles().map((role) => ({
+              label: role.name,
+              disabled: role.name === info.role,
+              action: () => runAndSync(() => daemon.assignRole(id, role.name)),
+            })),
+            ...(roles().length ? (["separator"] as const) : []),
+            {
+              label: roles().length ? "no role" : "no roles yet — create one with `fugue role create`",
+              disabled: !info.role,
+              action: () => runAndSync(() => daemon.assignRole(id, null)),
+            },
+          ],
         },
         {
           label: "connect to",
