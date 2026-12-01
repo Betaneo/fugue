@@ -7,8 +7,10 @@ use std::thread;
 use anyhow::{Context, Result};
 use fugue_protocol::{Screen, TermSize, TerminalInfo, TerminalStatus};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use tokio::sync::broadcast;
 
 const SCROLLBACK: usize = 5_000;
+const EVENT_BUFFER: usize = 1_024;
 
 fn to_nonzero(n: u16) -> NonZeroU16 {
     NonZeroU16::new(n).unwrap_or(NonZeroU16::MIN)
@@ -23,16 +25,33 @@ pub struct SpawnSpec {
     pub env: Vec<(String, String)>,
 }
 
+#[derive(Debug, Clone)]
+pub enum TermEvent {
+    Output(Arc<[u8]>),
+    Exited(Option<u32>),
+}
+
+pub struct Snapshot {
+    pub info: TerminalInfo,
+    pub size: TermSize,
+    pub screen: Vec<u8>,
+}
+
+struct State {
+    parser: vt100::Parser,
+    status: TerminalStatus,
+}
+
 pub struct Terminal {
     pub id: String,
     pub name: String,
     pub command: Vec<String>,
     pub cwd: PathBuf,
-    parser: Arc<Mutex<vt100::Parser>>,
+    state: Mutex<State>,
+    events: broadcast::Sender<TermEvent>,
     writer: Mutex<Box<dyn Write + Send>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     child: Mutex<Box<dyn Child + Send + Sync>>,
-    status: Arc<Mutex<TerminalStatus>>,
 }
 
 impl Terminal {
@@ -79,15 +98,18 @@ impl Terminal {
             name: spec.name,
             command: spec.command,
             cwd: spec.cwd,
-            parser: Arc::new(Mutex::new(vt100::Parser::new(
-                to_nonzero(spec.size.rows),
-                to_nonzero(spec.size.cols),
-                SCROLLBACK,
-            ))),
+            state: Mutex::new(State {
+                parser: vt100::Parser::new(
+                    to_nonzero(spec.size.rows),
+                    to_nonzero(spec.size.cols),
+                    SCROLLBACK,
+                ),
+                status: TerminalStatus::Running,
+            }),
+            events: broadcast::channel(EVENT_BUFFER).0,
             writer: Mutex::new(writer),
             master: Mutex::new(pty.master),
             child: Mutex::new(child),
-            status: Arc::new(Mutex::new(TerminalStatus::Running)),
         });
         term.start_reader(reader);
         Ok(term)
@@ -102,7 +124,7 @@ impl Terminal {
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) | Err(_) => break,
-                        Ok(n) => term.parser.lock().unwrap().process(&buf[..n]),
+                        Ok(n) => term.apply_output(&buf[..n]),
                     }
                 }
                 let code = term
@@ -112,20 +134,57 @@ impl Terminal {
                     .wait()
                     .ok()
                     .map(|s| s.exit_code());
-                *term.status.lock().unwrap() = TerminalStatus::Exited { code };
-                tracing::info!(id = %term.id, name = %term.name, ?code, "terminal exited");
+                term.mark_exited(code);
             })
             .expect("spawning pty reader thread");
     }
 
-    pub fn info(&self) -> TerminalInfo {
+    // processing and broadcasting under the state lock keeps `subscribe` gap-free
+    fn apply_output(&self, bytes: &[u8]) {
+        let mut state = self.state.lock().unwrap();
+        state.parser.process(bytes);
+        let _ = self.events.send(TermEvent::Output(bytes.into()));
+    }
+
+    fn mark_exited(&self, code: Option<u32>) {
+        let mut state = self.state.lock().unwrap();
+        state.status = TerminalStatus::Exited { code };
+        let _ = self.events.send(TermEvent::Exited(code));
+        tracing::info!(id = %self.id, name = %self.name, ?code, "terminal exited");
+    }
+
+    pub fn subscribe(&self) -> (Snapshot, broadcast::Receiver<TermEvent>) {
+        let state = self.state.lock().unwrap();
+        let receiver = self.events.subscribe();
+        let screen = state.parser.screen();
+        let (rows, cols) = screen.size();
+        let snapshot = Snapshot {
+            info: self.info_with(&state.status),
+            size: TermSize {
+                rows: rows.get(),
+                cols: cols.get(),
+            },
+            screen: screen.state_formatted().into_bytes(),
+        };
+        (snapshot, receiver)
+    }
+
+    fn info_with(&self, status: &TerminalStatus) -> TerminalInfo {
         TerminalInfo {
             id: self.id.clone(),
             name: self.name.clone(),
             command: self.command.clone(),
             cwd: self.cwd.clone(),
-            status: self.status.lock().unwrap().clone(),
+            status: status.clone(),
         }
+    }
+
+    pub fn info(&self) -> TerminalInfo {
+        self.info_with(&self.state.lock().unwrap().status)
+    }
+
+    pub fn is_running(&self) -> bool {
+        matches!(self.state.lock().unwrap().status, TerminalStatus::Running)
     }
 
     pub fn write(&self, data: &[u8]) -> Result<()> {
@@ -136,8 +195,8 @@ impl Terminal {
     }
 
     pub fn screen(&self, last_lines: Option<usize>) -> Screen {
-        let parser = self.parser.lock().unwrap();
-        let screen = parser.screen();
+        let state = self.state.lock().unwrap();
+        let screen = state.parser.screen();
         let (rows, cols) = screen.size();
         let contents = screen.contents();
         let lines: Vec<&str> = contents.lines().map(str::trim_end).collect();
@@ -163,15 +222,16 @@ impl Terminal {
             pixel_width: 0,
             pixel_height: 0,
         })?;
-        self.parser
+        self.state
             .lock()
             .unwrap()
+            .parser
             .set_size(to_nonzero(size.rows), to_nonzero(size.cols));
         Ok(())
     }
 
     pub fn kill(&self) -> Result<()> {
-        if matches!(*self.status.lock().unwrap(), TerminalStatus::Running) {
+        if self.is_running() {
             self.child.lock().unwrap().kill()?;
         }
         Ok(())

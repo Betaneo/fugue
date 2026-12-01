@@ -3,12 +3,13 @@ use std::sync::{Arc, Mutex};
 
 use fugue_protocol::{
     Call, CheckParams, ENV_SOCKET, ENV_TERMINAL_ID, ENV_TERMINAL_NAME, ErrorBody, ErrorCode, Hello,
-    PROTOCOL_VERSION, SendParams, SpawnParams, Target,
+    PROTOCOL_VERSION, ResizeParams, SendParams, SpawnParams, Target,
 };
 use serde_json::Value;
+use tokio::sync::broadcast;
 
 use crate::store::{Store, TerminalRecord};
-use crate::terminal::{SpawnSpec, Terminal};
+use crate::terminal::{Snapshot, SpawnSpec, TermEvent, Terminal};
 
 pub struct Daemon {
     socket_path: PathBuf,
@@ -58,19 +59,44 @@ impl Daemon {
             }
             Call::Spawn(p) => self.spawn(p),
             Call::Check(CheckParams { target, lines }) => {
-                encode_result(self.find(&target)?.screen(lines))
+                encode_result(self.find_terminal(&target)?.screen(lines))
             }
             Call::Send(SendParams { target, data }) => {
-                self.find(&target)?
+                self.find_terminal(&target)?
                     .write(&data)
                     .map_err(|e| error_body(ErrorCode::Io, e.to_string()))?;
                 Ok(Value::Null)
             }
             Call::Kill(Target { target }) => self.kill(&target),
+            Call::Resize(ResizeParams { target, size }) => {
+                if size.rows == 0 || size.cols == 0 {
+                    return Err(error_body(
+                        ErrorCode::BadRequest,
+                        "size must be at least 1x1",
+                    ));
+                }
+                self.find_terminal(&target)?
+                    .resize(size)
+                    .map_err(|e| error_body(ErrorCode::Io, e.to_string()))?;
+                Ok(Value::Null)
+            }
+            Call::Attach(_) | Call::Detach(_) => Err(error_body(
+                ErrorCode::BadRequest,
+                "attach and detach need a streaming connection",
+            )),
         }
     }
 
-    fn find(&self, target: &str) -> Result<Arc<Terminal>, ErrorBody> {
+    pub fn attach(
+        &self,
+        target: &str,
+    ) -> Result<(Arc<Terminal>, Snapshot, broadcast::Receiver<TermEvent>), ErrorBody> {
+        let term = self.find_terminal(target)?;
+        let (snapshot, events) = term.subscribe();
+        Ok((term, snapshot, events))
+    }
+
+    pub fn find_terminal(&self, target: &str) -> Result<Arc<Terminal>, ErrorBody> {
         let terms = self.terminals.lock().unwrap();
         terms
             .iter()
@@ -165,7 +191,7 @@ impl Daemon {
     }
 
     fn kill(&self, target: &str) -> CallResult {
-        let term = self.find(target)?;
+        let term = self.find_terminal(target)?;
         term.kill()
             .map_err(|e| error_body(ErrorCode::Io, e.to_string()))?;
         self.terminals.lock().unwrap().retain(|t| t.id != term.id);

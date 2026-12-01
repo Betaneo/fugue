@@ -1,10 +1,11 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fugue_core::{Daemon, server, store::Store};
 use fugue_protocol::{
-    Call, CheckParams, Outcome, Request, Response, Screen, SendParams, SpawnParams, Target,
-    TerminalInfo, TerminalStatus,
+    Attached, Call, CheckParams, Event, EventKind, Outcome, Request, ResizeParams, Screen,
+    SendParams, ServerMessage, SpawnParams, Target, TermSize, TerminalInfo, TerminalStatus,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -15,6 +16,7 @@ struct Conn {
     r: BufReader<OwnedReadHalf>,
     w: OwnedWriteHalf,
     id: u64,
+    events: VecDeque<Event>,
 }
 
 impl Conn {
@@ -23,13 +25,48 @@ impl Conn {
         let mut line = serde_json::to_vec(&Request { id: self.id, call }).unwrap();
         line.push(b'\n');
         self.w.write_all(&line).await.unwrap();
+        loop {
+            match self.read_message().await {
+                ServerMessage::Event(event) => self.events.push_back(event),
+                ServerMessage::Response(resp) => {
+                    assert_eq!(resp.id, self.id);
+                    return match resp.outcome {
+                        Outcome::Result(v) => Ok(v),
+                        Outcome::Error(e) => Err(e.message),
+                    };
+                }
+            }
+        }
+    }
+
+    async fn read_message(&mut self) -> ServerMessage {
         let mut buf = String::new();
-        self.r.read_line(&mut buf).await.unwrap();
-        let resp: Response = serde_json::from_str(&buf).unwrap();
-        assert_eq!(resp.id, self.id);
-        match resp.outcome {
-            Outcome::Result(v) => Ok(v),
-            Outcome::Error(e) => Err(e.message),
+        let read = tokio::time::timeout(Duration::from_secs(10), self.r.read_line(&mut buf));
+        read.await.expect("timed out reading from daemon").unwrap();
+        serde_json::from_str(&buf).unwrap_or_else(|e| panic!("bad line {buf:?}: {e}"))
+    }
+
+    async fn next_event(&mut self) -> Event {
+        if let Some(event) = self.events.pop_front() {
+            return event;
+        }
+        match self.read_message().await {
+            ServerMessage::Event(event) => event,
+            ServerMessage::Response(resp) => panic!("unexpected response {resp:?}"),
+        }
+    }
+
+    async fn collect_output_until(&mut self, needle: &str) -> String {
+        let mut seen = Vec::new();
+        loop {
+            match self.next_event().await.kind {
+                EventKind::Output { data } => seen.extend_from_slice(&data),
+                EventKind::Exited { code } => panic!("exited ({code:?}) before {needle:?}"),
+            }
+            let text = String::from_utf8_lossy(&seen).into_owned();
+            if text.contains(needle) {
+                return text;
+            }
         }
     }
 
@@ -70,6 +107,7 @@ async fn start_daemon() -> (tempfile::TempDir, Conn) {
             r: BufReader::new(r),
             w,
             id: 0,
+            events: VecDeque::new(),
         },
     )
 }
@@ -194,4 +232,117 @@ async fn second_daemon_on_same_socket_is_refused() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("already listening"), "{err}");
+}
+
+#[tokio::test]
+async fn attach_streams_snapshot_then_live_output_then_exit() {
+    let (dir, mut c) = start_daemon().await;
+    let script = r#"echo ready; while read l; do echo "got:$l"; [ "$l" = bye ] && exit 3; done"#;
+    c.call(spawn_call("Ravel", &["sh", "-c", script], dir.path()))
+        .await
+        .unwrap();
+    c.wait_for("Ravel", "ready").await;
+
+    let attached: Attached = serde_json::from_value(
+        c.call(Call::Attach(Target {
+            target: "Ravel".into(),
+        }))
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(attached.info.name, "Ravel");
+    assert!(String::from_utf8_lossy(&attached.snapshot).contains("ready"));
+
+    c.call(Call::Send(SendParams {
+        target: "Ravel".into(),
+        data: b"hello\r".to_vec(),
+    }))
+    .await
+    .unwrap();
+    c.collect_output_until("got:hello").await;
+
+    c.call(Call::Send(SendParams {
+        target: "Ravel".into(),
+        data: b"bye\r".to_vec(),
+    }))
+    .await
+    .unwrap();
+    loop {
+        let event = c.next_event().await;
+        assert_eq!(event.terminal, attached.info.id);
+        if let EventKind::Exited { code } = event.kind {
+            assert_eq!(code, Some(3));
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn detach_stops_events() {
+    let (dir, mut c) = start_daemon().await;
+    let script = r#"while read l; do echo "got:$l"; done"#;
+    c.call(spawn_call("Satie", &["sh", "-c", script], dir.path()))
+        .await
+        .unwrap();
+    c.call(Call::Attach(Target {
+        target: "Satie".into(),
+    }))
+    .await
+    .unwrap();
+    c.call(Call::Detach(Target {
+        target: "Satie".into(),
+    }))
+    .await
+    .unwrap();
+    c.events.clear();
+
+    c.call(Call::Send(SendParams {
+        target: "Satie".into(),
+        data: b"quiet\r".to_vec(),
+    }))
+    .await
+    .unwrap();
+    c.wait_for("Satie", "got:quiet").await;
+    assert!(
+        c.events.is_empty(),
+        "got events after detach: {:?}",
+        c.events
+    );
+}
+
+#[tokio::test]
+async fn resize_changes_the_screen_size() {
+    let (dir, mut c) = start_daemon().await;
+    c.call(spawn_call(
+        "Liszt",
+        &["sh", "-c", "stty size; sleep 5"],
+        dir.path(),
+    ))
+    .await
+    .unwrap();
+    c.call(Call::Resize(ResizeParams {
+        target: "Liszt".into(),
+        size: TermSize { rows: 30, cols: 90 },
+    }))
+    .await
+    .unwrap();
+    let screen: Screen = serde_json::from_value(
+        c.call(Call::Check(CheckParams {
+            target: "Liszt".into(),
+            lines: None,
+        }))
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!((screen.rows, screen.cols), (30, 90));
+
+    let zero = c
+        .call(Call::Resize(ResizeParams {
+            target: "Liszt".into(),
+            size: TermSize { rows: 0, cols: 10 },
+        }))
+        .await;
+    assert!(zero.is_err());
 }

@@ -1,16 +1,24 @@
+use std::collections::HashMap;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use fugue_protocol::{ErrorBody, ErrorCode, Outcome, Request, Response};
+use fugue_protocol::{
+    Attached, Call, ErrorBody, ErrorCode, Event, EventKind, Outcome, Request, Response, Target,
+};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{broadcast, mpsc};
+use tokio::task::JoinHandle;
 
 use crate::daemon::Daemon;
+use crate::terminal::{TermEvent, Terminal};
 
 const MAX_LINE: usize = 16 * 1024 * 1024;
+const OUTBOX: usize = 256;
+const FULL_RESET: &[u8] = b"\x1bc";
 
 pub async fn bind(path: &Path) -> Result<UnixListener> {
     if let Some(dir) = path.parent() {
@@ -43,7 +51,37 @@ pub async fn serve(listener: UnixListener, daemon: Arc<Daemon>) -> Result<()> {
 }
 
 async fn handle_connection(stream: UnixStream, daemon: Arc<Daemon>) -> io::Result<()> {
-    let (read, mut write) = stream.into_split();
+    let (read, write) = stream.into_split();
+    let (outbox, inbox) = mpsc::channel::<Vec<u8>>(OUTBOX);
+    let writer = tokio::spawn(drain_outbox(write, inbox));
+    let mut attachments: HashMap<String, JoinHandle<()>> = HashMap::new();
+
+    let result = read_requests(read, &daemon, &outbox, &mut attachments).await;
+
+    for (_, task) in attachments.drain() {
+        task.abort();
+    }
+    drop(outbox);
+    let _ = writer.await;
+    result
+}
+
+async fn drain_outbox(
+    mut write: tokio::net::unix::OwnedWriteHalf,
+    mut inbox: mpsc::Receiver<Vec<u8>>,
+) -> io::Result<()> {
+    while let Some(line) = inbox.recv().await {
+        write.write_all(&line).await?;
+    }
+    Ok(())
+}
+
+async fn read_requests(
+    read: tokio::net::unix::OwnedReadHalf,
+    daemon: &Arc<Daemon>,
+    outbox: &mpsc::Sender<Vec<u8>>,
+    attachments: &mut HashMap<String, JoinHandle<()>>,
+) -> io::Result<()> {
     let mut reader = BufReader::new(read);
     let mut line = String::new();
     loop {
@@ -66,8 +104,41 @@ async fn handle_connection(stream: UnixStream, daemon: Arc<Daemon>) -> io::Resul
         }
 
         let response = match serde_json::from_str::<Request>(&line) {
+            Ok(Request {
+                id,
+                call: Call::Attach(Target { target }),
+            }) => match daemon.attach(&target) {
+                Ok((term, snapshot, events)) => {
+                    let terminal_id = term.id.clone();
+                    let attached = Attached {
+                        info: snapshot.info,
+                        size: snapshot.size,
+                        snapshot: snapshot.screen,
+                    };
+                    send_line(outbox, &respond(id, Ok(to_json(&attached)))).await?;
+                    let task = tokio::spawn(forward_events(term, events, outbox.clone()));
+                    if let Some(previous) = attachments.insert(terminal_id, task) {
+                        previous.abort();
+                    }
+                    continue;
+                }
+                Err(e) => respond(id, Err(e)),
+            },
+            Ok(Request {
+                id,
+                call: Call::Detach(Target { target }),
+            }) => {
+                let key = daemon
+                    .find_terminal(&target)
+                    .map(|term| term.id.clone())
+                    .unwrap_or(target);
+                if let Some(task) = attachments.remove(&key) {
+                    task.abort();
+                }
+                respond(id, Ok(serde_json::Value::Null))
+            }
             Ok(Request { id, call }) => {
-                let daemon = Arc::clone(&daemon);
+                let daemon = Arc::clone(daemon);
                 let outcome = tokio::task::spawn_blocking(move || daemon.handle(call))
                     .await
                     .unwrap_or_else(|e| {
@@ -76,27 +147,75 @@ async fn handle_connection(stream: UnixStream, daemon: Arc<Daemon>) -> io::Resul
                             message: format!("handler panicked: {e}"),
                         })
                     });
-                Response {
-                    id,
-                    outcome: match outcome {
-                        Ok(v) => Outcome::Result(v),
-                        Err(e) => Outcome::Error(e),
-                    },
-                }
+                respond(id, outcome)
             }
-            Err(e) => Response {
-                id: guess_request_id(&line),
-                outcome: Outcome::Error(ErrorBody {
+            Err(e) => respond(
+                guess_request_id(&line),
+                Err(ErrorBody {
                     code: ErrorCode::BadRequest,
                     message: e.to_string(),
                 }),
-            },
+            ),
         };
-
-        let mut out = serde_json::to_vec(&response).expect("responses always serialize");
-        out.push(b'\n');
-        write.write_all(&out).await?;
+        send_line(outbox, &response).await?;
     }
+}
+
+async fn forward_events(
+    term: Arc<Terminal>,
+    mut events: broadcast::Receiver<TermEvent>,
+    outbox: mpsc::Sender<Vec<u8>>,
+) {
+    loop {
+        let kind = match events.recv().await {
+            Ok(TermEvent::Output(data)) => EventKind::Output {
+                data: data.to_vec(),
+            },
+            Ok(TermEvent::Exited(code)) => EventKind::Exited { code },
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                let (snapshot, fresh) = term.subscribe();
+                events = fresh;
+                let mut data = FULL_RESET.to_vec();
+                data.extend_from_slice(&snapshot.screen);
+                EventKind::Output { data }
+            }
+            Err(broadcast::error::RecvError::Closed) => return,
+        };
+        let exited = matches!(kind, EventKind::Exited { .. });
+        let event = Event {
+            terminal: term.id.clone(),
+            kind,
+        };
+        if send_line(&outbox, &event).await.is_err() || exited {
+            return;
+        }
+    }
+}
+
+fn respond(id: u64, outcome: Result<serde_json::Value, ErrorBody>) -> Response {
+    Response {
+        id,
+        outcome: match outcome {
+            Ok(v) => Outcome::Result(v),
+            Err(e) => Outcome::Error(e),
+        },
+    }
+}
+
+fn to_json<T: serde::Serialize>(value: &T) -> serde_json::Value {
+    serde_json::to_value(value).expect("protocol types always serialize")
+}
+
+async fn send_line<T: serde::Serialize>(
+    outbox: &mpsc::Sender<Vec<u8>>,
+    message: &T,
+) -> io::Result<()> {
+    let mut line = serde_json::to_vec(message).expect("protocol types always serialize");
+    line.push(b'\n');
+    outbox
+        .send(line)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "client went away"))
 }
 
 fn guess_request_id(line: &str) -> u64 {
