@@ -1,0 +1,18 @@
+[package]
+name = "fugue-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Command-line client agents use to talk to Fugue"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+fugue-protocol.workspace = true
+serde = "1.0.229"
+serde_json = "1.0.154"
+
+[[bin]]
+name = "fugue"
+path = "src/main.rs"
