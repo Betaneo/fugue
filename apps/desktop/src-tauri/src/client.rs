@@ -129,7 +129,13 @@ fn launch_daemon(socket: &Path) -> Result<()> {
 
     let program = locate_daemon();
     let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
-    Command::new(&program)
+    let mut command = Command::new(&program);
+    for (key, _) in std::env::vars_os() {
+        if is_launcher_noise(&key.to_string_lossy()) {
+            command.env_remove(&key);
+        }
+    }
+    command
         .arg("--socket")
         .arg(socket)
         .current_dir(home)
@@ -142,6 +148,12 @@ fn launch_daemon(socket: &Path) -> Result<()> {
     Ok(())
 }
 
+// the daemon's environment becomes every terminal's, so tooling that launched the app must not leak in
+fn is_launcher_noise(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key.starts_with("npm_") || key == "init_cwd" || key.starts_with("tauri_") || key == "node_env"
+}
+
 async fn wait_for_socket(socket: &Path) -> Result<UnixStream> {
     let deadline = tokio::time::Instant::now() + DAEMON_BOOT_TIMEOUT;
     loop {
@@ -152,5 +164,26 @@ async fn wait_for_socket(socket: &Path) -> Result<UnixStream> {
             bail!("fugued did not open {} in time", socket.display());
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_launcher_noise;
+
+    #[test]
+    fn launcher_noise_is_recognised() {
+        for key in [
+            "npm_config_prefix",
+            "NPM_CONFIG_PREFIX",
+            "npm_lifecycle_event",
+            "INIT_CWD",
+            "TAURI_ENV_DEBUG",
+        ] {
+            assert!(is_launcher_noise(key), "{key}");
+        }
+        for key in ["PATH", "HOME", "NODE_OPTIONS", "SHELL"] {
+            assert!(!is_launcher_noise(key), "{key}");
+        }
     }
 }
