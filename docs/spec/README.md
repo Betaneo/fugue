@@ -36,7 +36,7 @@ Where we deliberately do the same, differently, or better — and why.
 | [agent messaging: ask, check, send](agent-messaging.md) | partly implemented |
 | [teams: conductor, recruit, connections, ensembles](teams.md) | partly implemented |
 | [roles](roles.md) | implemented |
-| [notes and stacks](notes.md) | draft |
+| [notes and stacks](notes.md) | implemented |
 | [routines](routines.md) | draft |
 
 ## Still to write
