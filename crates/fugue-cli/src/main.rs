@@ -9,8 +9,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use fugue_protocol::{
     Answer, AskParams, Call, CheckParams, ConductorParams, Hello, Link, Outcome, Peers, Request,
-    Response, Screen, SendParams, SpawnParams, Target, TerminalInfo, TerminalStatus,
-    decode_escapes,
+    Response, RoleAssignParams, RoleDeleteParams, RoleEditParams, RoleInfo, RoleName, RoleParams,
+    Screen, SendParams, SpawnParams, Target, TerminalInfo, TerminalStatus, decode_escapes,
 };
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -96,6 +96,8 @@ enum Cmd {
         name: String,
         #[arg(long, help = "working directory [default: current directory]")]
         cwd: Option<PathBuf>,
+        #[arg(long, help = "start it with this role")]
+        role: Option<String>,
         #[arg(last = true)]
         command: Vec<String>,
     },
@@ -104,6 +106,8 @@ enum Cmd {
         name: String,
         #[arg(long, help = "working directory [default: current directory]")]
         dir: Option<PathBuf>,
+        #[arg(long, help = "start it with this role")]
+        role: Option<String>,
         #[arg(last = true)]
         command: Vec<String>,
     },
@@ -115,11 +119,51 @@ enum Cmd {
     Dismiss { target: String },
     #[command(about = "stop a terminal and remove it")]
     Kill { target: String },
+    #[command(
+        subcommand,
+        about = "reusable job descriptions given to agents when they start"
+    )]
+    Role(RoleCmd),
     #[command(about = "promote or demote a conductor (people only, not agents)")]
     Conductor {
         target: String,
         #[arg(value_parser = ["on", "off"])]
         state: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum RoleCmd {
+    #[command(about = "list roles and who uses them")]
+    List,
+    #[command(about = "print a role's prompt")]
+    Show { name: String },
+    #[command(about = "(conductor) add a role")]
+    Create { name: String, prompt: String },
+    #[command(about = "(conductor) replace a role's prompt")]
+    Write { name: String, prompt: String },
+    #[command(about = "(conductor) replace text that appears once in a role's prompt")]
+    Edit {
+        name: String,
+        old: String,
+        new: String,
+    },
+    #[command(about = "(conductor) delete a role")]
+    Delete {
+        name: String,
+        #[arg(
+            long,
+            help = "delete it even if terminals use it, and unassign it from them"
+        )]
+        force: bool,
+    },
+    #[command(about = "(conductor) give a terminal a role and restart it with it")]
+    Assign {
+        target: String,
+        #[arg(required_unless_present = "none")]
+        role: Option<String>,
+        #[arg(long, conflicts_with = "role", help = "clear the terminal's role")]
+        none: bool,
     },
 }
 
@@ -191,13 +235,18 @@ fn describe(info: &TerminalInfo) -> String {
     } else {
         info.command.join(" ")
     };
-    let role = if info.is_conductor {
+    let conductor = if info.is_conductor {
         " · conductor"
     } else {
         ""
     };
+    let role = info
+        .role
+        .as_deref()
+        .map(|r| format!(" · role {r}"))
+        .unwrap_or_default();
     format!(
-        "{}{role}\n  {status} · {command} · {}",
+        "{}{conductor}{role}\n  {status} · {command} · {}",
         info.name,
         info.cwd.display()
     )
@@ -380,10 +429,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
             };
             let () = client.call(Call::Send(SendParams { target, data }))?;
         }
-        Cmd::Spawn { name, cwd, command }
+        Cmd::Spawn {
+            name,
+            cwd,
+            role,
+            command,
+        }
         | Cmd::Recruit {
             name,
             dir: cwd,
+            role,
             command,
         } => {
             let cwd = match cwd {
@@ -395,6 +450,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 command,
                 cwd: Some(cwd),
                 size: None,
+                role,
             }))?;
             if cli.json {
                 print_json(&info)?;
@@ -419,6 +475,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Dismiss { target } | Cmd::Kill { target } => {
             let () = client.call(Call::Kill(Target { target }))?;
         }
+        Cmd::Role(cmd) => return run_role(&mut client, cmd, cli.json),
         Cmd::Conductor { target, state } => {
             let info: TerminalInfo = client.call(Call::SetConductor(ConductorParams {
                 target,
@@ -433,6 +490,76 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     "no longer a conductor"
                 }
             );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_role(role: &RoleInfo) {
+    let users = if role.used_by.is_empty() {
+        "unused".to_owned()
+    } else {
+        format!("used by {}", role.used_by.join(", "))
+    };
+    let first = role.prompt.lines().next().unwrap_or_default();
+    println!("{} — {first} ({users})", role.name);
+}
+
+fn run_role(client: &mut Client, cmd: RoleCmd, json: bool) -> Result<ExitCode> {
+    let changed: Option<RoleInfo> = match cmd {
+        RoleCmd::List => {
+            let roles: Vec<RoleInfo> = client.call(Call::Roles)?;
+            if json {
+                print_json(&roles)?;
+            } else if roles.is_empty() {
+                println!("(no roles) — add one with `fugue role create NAME PROMPT`");
+            } else {
+                roles.iter().for_each(print_role);
+            }
+            None
+        }
+        RoleCmd::Show { name } => {
+            let role: RoleInfo = client.call(Call::RoleShow(RoleName { name }))?;
+            if json {
+                print_json(&role)?;
+            } else {
+                println!("{}\n\n{}", role.name, role.prompt);
+            }
+            None
+        }
+        RoleCmd::Create { name, prompt } => {
+            Some(client.call(Call::RoleCreate(RoleParams { name, prompt }))?)
+        }
+        RoleCmd::Write { name, prompt } => {
+            Some(client.call(Call::RoleWrite(RoleParams { name, prompt }))?)
+        }
+        RoleCmd::Edit { name, old, new } => {
+            Some(client.call(Call::RoleEdit(RoleEditParams { name, old, new }))?)
+        }
+        RoleCmd::Delete { name, force } => {
+            let () = client.call(Call::RoleDelete(RoleDeleteParams {
+                name: name.clone(),
+                force,
+            }))?;
+            println!("deleted role `{name}`");
+            None
+        }
+        RoleCmd::Assign { target, role, none } => {
+            let role = if none { None } else { role };
+            let info: TerminalInfo =
+                client.call(Call::RoleAssign(RoleAssignParams { target, role }))?;
+            match &info.role {
+                Some(role) => println!("`{}` restarted with role `{role}`", info.name),
+                None => println!("`{}` restarted without a role", info.name),
+            }
+            None
+        }
+    };
+    if let Some(role) = changed {
+        if json {
+            print_json(&role)?;
+        } else {
+            print_role(&role);
         }
     }
     Ok(ExitCode::SUCCESS)
