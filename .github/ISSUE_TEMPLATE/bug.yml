@@ -1,0 +1,30 @@
+name: bug
+description: something does not work as described
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: what happened
+      description: what you did, what you expected, what you saw instead
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: steps to reproduce
+      placeholder: |
+        1. fugue spawn …
+        2. fugue ask …
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: version
+      description: output of `fugue ping`
+  - type: input
+    id: system
+    attributes:
+      label: system
+      placeholder: ubuntu 24.04, wayland

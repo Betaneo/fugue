@@ -1,0 +1,18 @@
+name: feature
+description: propose something fugue should do
+labels: [feature]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: the problem
+      description: what you are trying to do and why it is hard today
+    validations:
+      required: true
+  - type: textarea
+    id: behaviour
+    attributes:
+      label: proposed behaviour
+      description: what the person or the agent would see and run; this becomes the spec in docs/spec/
+    validations:
+      required: true
