@@ -13,6 +13,7 @@ type TerminalNodeProps = {
   onFrameChange: (frame: Frame) => void;
   onClose: () => void;
   onFocus: () => void;
+  onHeaderMenu: (event: MouseEvent) => void;
 };
 
 const THEME = {
@@ -156,7 +157,15 @@ export function TerminalNode(props: TerminalNodeProps) {
         props.onFocus();
       }}
     >
-      <header class="node-header" onPointerDown={startMove}>
+      <header
+        class="node-header"
+        onPointerDown={startMove}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          props.onHeaderMenu(e);
+        }}
+      >
         <span class="status-dot" classList={{ live: running() }} />
         <span class="node-name">{props.info.name}</span>
         <span class="node-command">{describeCommand(props.info)}</span>

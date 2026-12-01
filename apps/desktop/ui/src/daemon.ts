@@ -2,9 +2,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 
 export type TermSize = { rows: number; cols: number };
 
-export type TerminalStatus =
-  | { state: "running" }
-  | { state: "exited"; code: number | null };
+export type TerminalStatus = { state: "running" } | { state: "exited"; code: number | null };
 
 export type TerminalInfo = {
   id: string;
@@ -46,10 +44,8 @@ export const daemon = {
   list: () => call<TerminalInfo[]>("list"),
   spawn: (name: string, command: string[], cwd: string | null, size: TermSize) =>
     call<TerminalInfo>("spawn", { name, command, cwd, size }),
-  sendText: (target: string, text: string) =>
-    call<null>("send", { target, data: encodeBase64(encoder.encode(text)) }),
-  sendBinary: (target: string, binary: string) =>
-    call<null>("send", { target, data: btoa(binary) }),
+  sendText: (target: string, text: string) => call<null>("send", { target, data: encodeBase64(encoder.encode(text)) }),
+  sendBinary: (target: string, binary: string) => call<null>("send", { target, data: btoa(binary) }),
   resize: (target: string, size: TermSize) => call<null>("resize", { target, size }),
   kill: (target: string) => call<null>("kill", { target }),
   socket: () => invoke<string>("daemon_socket"),

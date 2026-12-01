@@ -1,7 +1,16 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "main window: core events and window basics only; everything else goes through fugue's own commands",
-  "windows": ["main"],
-  "permissions": ["core:default"]
+  "description": "main window: core events, window controls for the custom title bar; everything else goes through fugue's own commands",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-close",
+    "core:window:allow-internal-toggle-maximize"
+  ]
 }
