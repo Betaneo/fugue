@@ -12,6 +12,30 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 use tokio::sync::broadcast;
 
 const SCROLLBACK: usize = 5_000;
+const INHERITED_EXACT: &[&str] = &[
+    "CLAUDECODE",
+    "CLAUDE_PID",
+    "CLAUDE_EFFORT",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_SSE_PORT",
+    "INIT_CWD",
+    "TERM_PROGRAM",
+    "TERM_PROGRAM_VERSION",
+];
+const INHERITED_PREFIXES: &[&str] = &[
+    "CLAUDE_CODE_CHILD_",
+    "CLAUDE_CODE_SESSION_",
+    "CLAUDE_CODE_MESSAGING_",
+    "MAESTRI_",
+    "FUGUE_",
+    "npm_",
+];
+
+// the daemon may be started from inside another agent or tool; its session markers and tokens must not reach new terminals
+pub fn is_inherited_session_var(key: &str) -> bool {
+    INHERITED_EXACT.contains(&key) || INHERITED_PREFIXES.iter().any(|p| key.starts_with(p))
+}
 const EVENT_BUFFER: usize = 1_024;
 
 fn to_nonzero(n: u16) -> NonZeroU16 {
@@ -88,6 +112,12 @@ impl Terminal {
             None => CommandBuilder::new_default_prog(),
         };
         cmd.cwd(&spec.cwd);
+        for (key, _) in std::env::vars_os() {
+            if key.to_str().is_some_and(is_inherited_session_var) {
+                cmd.env_remove(&key);
+            }
+        }
+        cmd.env("TERM_PROGRAM", "fugue");
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         for (k, v) in &spec.env {
@@ -284,5 +314,35 @@ impl Terminal {
 impl Drop for Terminal {
     fn drop(&mut self) {
         let _ = self.kill();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_markers_and_tokens_are_not_inherited() {
+        for key in [
+            "CLAUDECODE",
+            "CLAUDE_CODE_CHILD_SESSION",
+            "CLAUDE_CODE_MESSAGING_TOKEN",
+            "CLAUDE_CODE_SESSION_ID",
+            "MAESTRI_SOCKET",
+            "FUGUE_TERMINAL_ID",
+            "npm_config_prefix",
+            "TERM_PROGRAM",
+        ] {
+            assert!(is_inherited_session_var(key), "{key}");
+        }
+        for key in [
+            "PATH",
+            "HOME",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "ANTHROPIC_API_KEY",
+            "LANG",
+        ] {
+            assert!(!is_inherited_session_var(key), "{key}");
+        }
     }
 }
