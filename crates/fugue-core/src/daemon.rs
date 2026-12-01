@@ -4,12 +4,14 @@ use std::sync::{Arc, Mutex};
 
 use fugue_protocol::{
     Call, CheckParams, ConductorParams, Connection, ENV_SOCKET, ENV_TERMINAL_ID, ENV_TERMINAL_NAME,
-    ErrorBody, ErrorCode, Hello, Link, PROTOCOL_VERSION, Peers, ResizeParams, SendParams,
-    SpawnParams, Target, TerminalInfo,
+    ErrorBody, ErrorCode, Hello, Link, PROTOCOL_VERSION, Peers, ResizeParams, RoleAssignParams,
+    RoleDeleteParams, RoleEditParams, RoleInfo, RoleName, RoleParams, SendParams, SpawnParams,
+    Target, TermSize, TerminalInfo,
 };
 use serde_json::Value;
 use tokio::sync::broadcast;
 
+use crate::roles::{Role, RoleBook};
 use crate::store::{Store, TerminalRecord, order_pair};
 use crate::terminal::{Snapshot, SpawnSpec, TermEvent, Terminal};
 
@@ -19,6 +21,7 @@ pub struct Daemon {
     store: Mutex<Store>,
     terminals: Mutex<Vec<Arc<Terminal>>>,
     connections: Mutex<BTreeSet<(String, String)>>,
+    roles: RoleBook,
 }
 
 type CallResult = Result<Value, ErrorBody>;
@@ -42,6 +45,20 @@ fn encode_result<T: serde::Serialize>(v: T) -> CallResult {
     serde_json::to_value(v).map_err(|e| error_body(ErrorCode::Internal, e.to_string()))
 }
 
+fn role_error(e: anyhow::Error) -> ErrorBody {
+    let message = format!("{e:#}");
+    let code = if message.starts_with("no role named") {
+        ErrorCode::NotFound
+    } else {
+        ErrorCode::BadRequest
+    };
+    error_body(code, message)
+}
+
+fn require_conductor_if_agent(caller: Option<&Terminal>) -> Result<(), ErrorBody> {
+    caller.map_or(Ok(()), require_conductor)
+}
+
 fn require_conductor(caller: &Terminal) -> Result<(), ErrorBody> {
     if caller.is_conductor() {
         return Ok(());
@@ -56,13 +73,19 @@ fn require_conductor(caller: &Terminal) -> Result<(), ErrorBody> {
 }
 
 impl Daemon {
-    pub fn new(socket_path: PathBuf, cli_dir: Option<PathBuf>, store: Store) -> Self {
+    pub fn new(
+        socket_path: PathBuf,
+        cli_dir: Option<PathBuf>,
+        store: Store,
+        roles: RoleBook,
+    ) -> Self {
         Self {
             socket_path,
             cli_dir,
             store: Mutex::new(store),
             terminals: Mutex::new(Vec::new()),
             connections: Mutex::new(BTreeSet::new()),
+            roles,
         }
     }
 
@@ -162,6 +185,49 @@ impl Daemon {
                 }
                 encode_result(term.info())
             }
+            Call::Roles => {
+                let roles = self.roles.list().map_err(role_error)?;
+                encode_result(roles.iter().map(|r| self.role_info(r)).collect::<Vec<_>>())
+            }
+            Call::RoleShow(RoleName { name }) => {
+                encode_result(self.role_info(&self.roles.find(&name).map_err(role_error)?))
+            }
+            Call::RoleCreate(RoleParams { name, prompt }) => {
+                require_conductor_if_agent(caller)?;
+                encode_result(
+                    self.role_info(&self.roles.create(&name, &prompt).map_err(role_error)?),
+                )
+            }
+            Call::RoleWrite(RoleParams { name, prompt }) => {
+                require_conductor_if_agent(caller)?;
+                encode_result(
+                    self.role_info(&self.roles.write(&name, &prompt).map_err(role_error)?),
+                )
+            }
+            Call::RoleEdit(RoleEditParams { name, old, new }) => {
+                require_conductor_if_agent(caller)?;
+                encode_result(
+                    self.role_info(&self.roles.edit(&name, &old, &new).map_err(role_error)?),
+                )
+            }
+            Call::RoleDelete(RoleDeleteParams { name, force }) => {
+                require_conductor_if_agent(caller)?;
+                self.delete_role(&name, force)
+            }
+            Call::RoleAssign(RoleAssignParams { target, role }) => {
+                require_conductor_if_agent(caller)?;
+                let term = self.find_terminal(&target)?;
+                if caller.is_some_and(|c| c.id == term.id) {
+                    return Err(error_body(
+                        ErrorCode::BadRequest,
+                        "a terminal cannot change its own role; it would restart mid-command",
+                    ));
+                }
+                let role = role
+                    .map(|name| self.roles.find(&name).map_err(role_error))
+                    .transpose()?;
+                encode_result(self.restart_with_role(&term, role)?)
+            }
             Call::Attach(_) | Call::Detach(_) | Call::Ask(_) => Err(error_body(
                 ErrorCode::BadRequest,
                 "attach, detach and ask need a streaming connection",
@@ -247,6 +313,90 @@ impl Daemon {
             ));
         }
         Ok((a, b))
+    }
+
+    fn role_info(&self, role: &Role) -> RoleInfo {
+        let used_by = self
+            .terminals
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| t.role().as_deref() == Some(role.name.as_str()))
+            .map(|t| t.name.clone())
+            .collect();
+        RoleInfo {
+            id: role.id.clone(),
+            name: role.name.clone(),
+            prompt: role.prompt.clone(),
+            used_by,
+        }
+    }
+
+    fn delete_role(&self, name: &str, force: bool) -> CallResult {
+        let role = self.roles.find(name).map_err(role_error)?;
+        let users: Vec<Arc<Terminal>> = self
+            .terminals
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| t.role().as_deref() == Some(role.name.as_str()))
+            .cloned()
+            .collect();
+        if !users.is_empty() && !force {
+            let names: Vec<&str> = users.iter().map(|t| t.name.as_str()).collect();
+            return Err(error_body(
+                ErrorCode::BadRequest,
+                format!(
+                    "role `{}` is used by {}; pass --force to delete it anyway",
+                    role.name,
+                    names.join(", ")
+                ),
+            ));
+        }
+        for term in &users {
+            term.clear_role();
+            self.roles.clear_run(&term.id);
+            self.persist_role(&term.id, None);
+        }
+        self.roles.delete(&role.name).map_err(role_error)?;
+        Ok(Value::Null)
+    }
+
+    fn persist_role(&self, id: &str, role: Option<&str>) {
+        if let Err(e) = self.store.lock().unwrap().set_role(id, role) {
+            tracing::warn!(error = %e, "could not persist role");
+        }
+    }
+
+    fn restart_with_role(
+        &self,
+        old: &Arc<Terminal>,
+        role: Option<Role>,
+    ) -> Result<TerminalInfo, ErrorBody> {
+        let size = old.size();
+        // held for the whole swap so a client re-attaching on `replaced` finds the new process
+        let mut terms = self.terminals.lock().unwrap();
+        old.announce_replacement();
+        old.kill()
+            .map_err(|e| error_body(ErrorCode::Io, e.to_string()))?;
+        self.roles.clear_run(&old.id);
+
+        let fresh = self.launch(
+            old.id.clone(),
+            old.name.clone(),
+            old.command.clone(),
+            old.cwd.clone(),
+            size,
+            role.as_ref(),
+        )?;
+        fresh.set_conductor(old.is_conductor());
+        match terms.iter().position(|t| t.id == old.id) {
+            Some(index) => terms[index] = Arc::clone(&fresh),
+            None => terms.push(Arc::clone(&fresh)),
+        }
+        self.persist_role(&fresh.id, role.as_ref().map(|r| r.name.as_str()));
+        tracing::info!(id = %fresh.id, role = ?fresh.role(), "terminal restarted with a new role");
+        Ok(fresh.info())
     }
 
     fn infos(&self) -> Vec<TerminalInfo> {
@@ -347,6 +497,44 @@ impl Daemon {
         let name = Self::unique_name(&terms, name);
         let id = uuid::Uuid::new_v4().to_string();
 
+        let role = p
+            .role
+            .map(|name| self.roles.find(&name).map_err(role_error))
+            .transpose()?;
+        let term = self.launch(
+            id,
+            name,
+            p.command,
+            cwd,
+            p.size.unwrap_or_default(),
+            role.as_ref(),
+        )?;
+
+        if let Err(e) = self.store.lock().unwrap().insert_terminal(&TerminalRecord {
+            id: term.id.clone(),
+            name: term.name.clone(),
+            command: term.command.clone(),
+            cwd: term.cwd.clone(),
+        }) {
+            tracing::warn!(error = %e, "could not persist terminal");
+        }
+        self.persist_role(&term.id, term.role().as_deref());
+
+        let info = term.info();
+        terms.push(term);
+        tracing::info!(id = %info.id, name = %info.name, "terminal spawned");
+        Ok(info)
+    }
+
+    fn launch(
+        &self,
+        id: String,
+        name: String,
+        command: Vec<String>,
+        cwd: PathBuf,
+        size: TermSize,
+        role: Option<&Role>,
+    ) -> Result<Arc<Terminal>, ErrorBody> {
         let mut env = vec![
             (
                 ENV_SOCKET.to_owned(),
@@ -364,32 +552,33 @@ impl Daemon {
             }
         }
 
-        let term = Terminal::spawn(SpawnSpec {
+        let (program, workdir) = match role {
+            Some(role) => {
+                let launch = self
+                    .roles
+                    .prepare_launch(role, &id, &command, &cwd)
+                    .map_err(|e| error_body(ErrorCode::SpawnFailed, format!("{e:#}")))?;
+                env.extend(launch.env);
+                (launch.program, launch.workdir)
+            }
+            None => (command.clone(), cwd.clone()),
+        };
+        Terminal::spawn(SpawnSpec {
             id,
             name,
-            command: p.command,
+            command,
             cwd,
-            size: p.size.unwrap_or_default(),
+            program,
+            workdir,
+            role: role.map(|r| r.name.clone()),
+            size,
             env,
         })
-        .map_err(|e| error_body(ErrorCode::SpawnFailed, format!("{e:#}")))?;
-
-        if let Err(e) = self.store.lock().unwrap().insert_terminal(&TerminalRecord {
-            id: term.id.clone(),
-            name: term.name.clone(),
-            command: term.command.clone(),
-            cwd: term.cwd.clone(),
-        }) {
-            tracing::warn!(error = %e, "could not persist terminal");
-        }
-
-        let info = term.info();
-        terms.push(term);
-        tracing::info!(id = %info.id, name = %info.name, "terminal spawned");
-        Ok(info)
+        .map_err(|e| error_body(ErrorCode::SpawnFailed, format!("{e:#}")))
     }
 
     fn kill(&self, term: &Terminal) -> CallResult {
+        self.roles.clear_run(&term.id);
         term.kill()
             .map_err(|e| error_body(ErrorCode::Io, e.to_string()))?;
         self.terminals.lock().unwrap().retain(|t| t.id != term.id);

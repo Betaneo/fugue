@@ -47,6 +47,9 @@ pub struct SpawnSpec {
     pub name: String,
     pub command: Vec<String>,
     pub cwd: PathBuf,
+    pub program: Vec<String>,
+    pub workdir: PathBuf,
+    pub role: Option<String>,
     pub size: TermSize,
     pub env: Vec<(String, String)>,
 }
@@ -55,6 +58,7 @@ pub struct SpawnSpec {
 pub enum TermEvent {
     Output(Arc<[u8]>),
     Exited(Option<u32>),
+    Replaced,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -83,6 +87,7 @@ pub struct Terminal {
     pub name: String,
     pub command: Vec<String>,
     pub cwd: PathBuf,
+    role: Mutex<Option<String>>,
     is_conductor: AtomicBool,
     ask_lock: tokio::sync::Mutex<()>,
     state: Mutex<State>,
@@ -103,7 +108,7 @@ impl Terminal {
             })
             .context("opening pty")?;
 
-        let mut cmd = match spec.command.split_first() {
+        let mut cmd = match spec.program.split_first() {
             Some((program, args)) => {
                 let mut cmd = CommandBuilder::new(program);
                 cmd.args(args);
@@ -111,7 +116,7 @@ impl Terminal {
             }
             None => CommandBuilder::new_default_prog(),
         };
-        cmd.cwd(&spec.cwd);
+        cmd.cwd(&spec.workdir);
         for (key, _) in std::env::vars_os() {
             if key.to_str().is_some_and(is_inherited_session_var) {
                 cmd.env_remove(&key);
@@ -127,7 +132,7 @@ impl Terminal {
         let child = pty
             .slave
             .spawn_command(cmd)
-            .with_context(|| format!("spawning {:?}", spec.command))?;
+            .with_context(|| format!("spawning {:?}", spec.program))?;
         // the child owns the slave end; keeping it open here would hide eof from the reader
         drop(pty.slave);
 
@@ -142,6 +147,7 @@ impl Terminal {
             name: spec.name,
             command: spec.command,
             cwd: spec.cwd,
+            role: Mutex::new(spec.role),
             is_conductor: AtomicBool::new(false),
             ask_lock: tokio::sync::Mutex::new(()),
             state: Mutex::new(State {
@@ -227,6 +233,7 @@ impl Terminal {
             cwd: self.cwd.clone(),
             status: status.clone(),
             is_conductor: self.is_conductor(),
+            role: self.role(),
         }
     }
 
@@ -301,6 +308,27 @@ impl Terminal {
             .parser
             .set_size(to_nonzero(size.rows), to_nonzero(size.cols));
         Ok(())
+    }
+
+    pub fn role(&self) -> Option<String> {
+        self.role.lock().unwrap().clone()
+    }
+
+    pub fn clear_role(&self) {
+        *self.role.lock().unwrap() = None;
+    }
+
+    pub fn size(&self) -> fugue_protocol::TermSize {
+        let state = self.state.lock().unwrap();
+        let (rows, cols) = state.parser.screen().size();
+        fugue_protocol::TermSize {
+            rows: rows.get(),
+            cols: cols.get(),
+        }
+    }
+
+    pub fn announce_replacement(&self) {
+        let _ = self.events.send(TermEvent::Replaced);
     }
 
     pub fn kill(&self) -> Result<()> {

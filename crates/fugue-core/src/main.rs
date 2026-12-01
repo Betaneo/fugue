@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use fugue_core::{Daemon, server, store::Store};
+use fugue_core::{Daemon, roles::RoleBook, server, store::Store};
 
 struct Args {
     socket: PathBuf,
@@ -46,7 +46,8 @@ async fn main() -> Result<()> {
     let cli_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(PathBuf::from));
-    let daemon = Arc::new(Daemon::new(args.socket.clone(), cli_dir, store));
+    let roles = RoleBook::open(&args.data_dir)?;
+    let daemon = Arc::new(Daemon::new(args.socket.clone(), cli_dir, store, roles));
 
     let listener = server::bind(&args.socket).await?;
     tracing::info!(socket = %args.socket.display(), data = %args.data_dir.display(), "fugued listening");

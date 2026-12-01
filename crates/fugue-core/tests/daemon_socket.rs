@@ -2,11 +2,12 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use fugue_core::{Daemon, server, store::Store};
+use fugue_core::{Daemon, roles::RoleBook, server, store::Store};
 use fugue_protocol::{
     Answer, AskParams, Attached, Call, CheckParams, ConductorParams, Connection, Event, EventKind,
-    Link, Outcome, Peers, Request, ResizeParams, Screen, SendParams, ServerMessage, SpawnParams,
-    Target, TermSize, TerminalInfo, TerminalStatus,
+    Link, Outcome, Peers, Request, ResizeParams, RoleAssignParams, RoleDeleteParams, RoleInfo,
+    RoleName, RoleParams, Screen, SendParams, ServerMessage, SpawnParams, Target, TermSize,
+    TerminalInfo, TerminalStatus,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -72,6 +73,7 @@ impl Conn {
             match self.next_event().await.kind {
                 EventKind::Output { data } => seen.extend_from_slice(&data),
                 EventKind::Exited { code } => panic!("exited ({code:?}) before {needle:?}"),
+                EventKind::Replaced => panic!("replaced before {needle:?}"),
             }
             let text = String::from_utf8_lossy(&seen).into_owned();
             if text.contains(needle) {
@@ -107,7 +109,13 @@ impl Conn {
 async fn start_daemon() -> (tempfile::TempDir, Conn) {
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("run/fugue.sock");
-    let daemon = Arc::new(Daemon::new(sock.clone(), None, Store::in_memory().unwrap()));
+    let roles = RoleBook::open(&dir.path().join("data")).unwrap();
+    let daemon = Arc::new(Daemon::new(
+        sock.clone(),
+        None,
+        Store::in_memory().unwrap(),
+        roles,
+    ));
     let listener = server::bind(&sock).await.unwrap();
     tokio::spawn(server::serve(listener, daemon));
     let (r, w) = UnixStream::connect(&sock).await.unwrap().into_split();
@@ -128,6 +136,7 @@ fn spawn_call(name: &str, cmd: &[&str], cwd: &std::path::Path) -> Call {
         command: cmd.iter().map(|s| s.to_string()).collect(),
         cwd: Some(cwd.to_path_buf()),
         size: None,
+        role: None,
     })
 }
 
@@ -579,4 +588,200 @@ async fn a_terminal_cannot_ask_itself() {
         .await
         .unwrap_err();
     assert!(refused.contains("cannot ask itself"), "{refused}");
+}
+
+fn create_role(name: &str, prompt: &str) -> Call {
+    Call::RoleCreate(RoleParams {
+        name: name.into(),
+        prompt: prompt.into(),
+    })
+}
+
+fn spawn_with_role(name: &str, cmd: &[&str], cwd: &std::path::Path, role: &str) -> Call {
+    Call::Spawn(SpawnParams {
+        name: name.into(),
+        command: cmd.iter().map(|s| s.to_string()).collect(),
+        cwd: Some(cwd.to_path_buf()),
+        size: None,
+        role: Some(role.into()),
+    })
+}
+
+fn assign(target: &str, role: Option<&str>) -> Call {
+    Call::RoleAssign(RoleAssignParams {
+        target: target.into(),
+        role: role.map(str::to_owned),
+    })
+}
+
+#[tokio::test]
+async fn generic_agents_start_in_a_role_directory() {
+    let (dir, mut c) = start_daemon().await;
+    c.call(create_role("Reviewer", "review every diff"))
+        .await
+        .unwrap();
+    let script = r#"pwd; head -1 AGENTS.md; grep -c "review every diff" CLAUDE.md GEMINI.md; echo "role=$FUGUE_ROLE"; sleep 30"#;
+    let info: TerminalInfo = serde_json::from_value(
+        c.call(spawn_with_role(
+            "Rev",
+            &["sh", "-c", script],
+            dir.path(),
+            "reviewer",
+        ))
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(info.role.as_deref(), Some("Reviewer"));
+    assert_eq!(
+        info.cwd,
+        dir.path(),
+        "the terminal still reports the project directory"
+    );
+    let screen = c.wait_for("Rev", "role=Reviewer").await;
+    assert!(screen.contains("role-runs"), "{screen}");
+    assert!(screen.contains("# Your role: Reviewer"), "{screen}");
+    assert!(
+        screen.contains("CLAUDE.md:1") && screen.contains("GEMINI.md:1"),
+        "{screen}"
+    );
+}
+
+#[tokio::test]
+async fn flag_capable_agents_get_the_role_and_stay_in_the_project() {
+    let (dir, mut c) = start_daemon().await;
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let fake = bin.join("claude");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\necho \"args: $*\"\necho \"here: $(pwd)\"\nsleep 30\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+
+    c.call(create_role("Reviewer", "review every diff"))
+        .await
+        .unwrap();
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    c.call(spawn_with_role(
+        "Claude",
+        &[fake.to_str().unwrap(), "--model", "sonnet"],
+        &project,
+        "Reviewer",
+    ))
+    .await
+    .unwrap();
+    let screen = c.wait_for("Claude", "here:").await;
+    assert!(
+        screen.contains("--model sonnet --append-system-prompt-file"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains(&format!("here: {}", project.display())),
+        "{screen}"
+    );
+}
+
+#[tokio::test]
+async fn assigning_a_role_restarts_the_agent_and_tells_watchers() {
+    let (dir, mut c) = start_daemon().await;
+    c.call(create_role("Reviewer", "review every diff"))
+        .await
+        .unwrap();
+    let script = r#"echo "role=${FUGUE_ROLE:-none}"; sleep 30"#;
+    let before = spawn_info(&mut c, "Worker", &["sh", "-c", script], dir.path()).await;
+    c.wait_for("Worker", "role=none").await;
+    c.call(Call::Attach(Target {
+        target: "Worker".into(),
+    }))
+    .await
+    .unwrap();
+
+    let after: TerminalInfo =
+        serde_json::from_value(c.call(assign("Worker", Some("Reviewer"))).await.unwrap()).unwrap();
+    assert_eq!(after.id, before.id, "the terminal keeps its identity");
+    assert_eq!(after.role.as_deref(), Some("Reviewer"));
+    loop {
+        if matches!(c.next_event().await.kind, EventKind::Replaced) {
+            break;
+        }
+    }
+    let again: Attached = serde_json::from_value(
+        c.call(Call::Attach(Target {
+            target: "Worker".into(),
+        }))
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        again.info.role.as_deref(),
+        Some("Reviewer"),
+        "re-attaching right after `replaced` reaches the new process"
+    );
+    c.wait_for("Worker", "role=Reviewer").await;
+
+    let cleared: TerminalInfo =
+        serde_json::from_value(c.call(assign("Worker", None)).await.unwrap()).unwrap();
+    assert_eq!(cleared.role, None);
+    c.wait_for("Worker", "role=none").await;
+}
+
+#[tokio::test]
+async fn role_rules_for_agents_and_deletion() {
+    let (dir, mut c) = start_daemon().await;
+    let agent = spawn_info(&mut c, "Agent", &["sleep", "30"], dir.path()).await;
+    c.call(create_role("Reviewer", "review every diff"))
+        .await
+        .unwrap();
+
+    let roles: Vec<RoleInfo> =
+        serde_json::from_value(c.call_as(Some(&agent.id), Call::Roles).await.unwrap()).unwrap();
+    assert_eq!(roles.len(), 1, "anyone can list roles");
+    c.call_as(
+        Some(&agent.id),
+        Call::RoleShow(RoleName {
+            name: "reviewer".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    let refused = c
+        .call_as(Some(&agent.id), create_role("Other", "x"))
+        .await
+        .unwrap_err();
+    assert!(refused.contains("not the conductor"), "{refused}");
+
+    let missing = c
+        .call(spawn_with_role("X", &["sleep", "30"], dir.path(), "Nope"))
+        .await
+        .unwrap_err();
+    assert!(missing.contains("no role named `Nope`"), "{missing}");
+
+    c.call(spawn_with_role(
+        "User",
+        &["sh", "-c", "sleep 30"],
+        dir.path(),
+        "Reviewer",
+    ))
+    .await
+    .unwrap();
+    let delete = |force| {
+        Call::RoleDelete(RoleDeleteParams {
+            name: "Reviewer".into(),
+            force,
+        })
+    };
+    let in_use = c.call(delete(false)).await.unwrap_err();
+    assert!(in_use.contains("used by User"), "{in_use}");
+    c.call(delete(true)).await.unwrap();
+    let list: Vec<TerminalInfo> =
+        serde_json::from_value(c.call(Call::List).await.unwrap()).unwrap();
+    assert!(list.iter().all(|t| t.role.is_none()), "{list:?}");
+    let runs = std::fs::read_dir(dir.path().join("data/role-runs"))
+        .unwrap()
+        .count();
+    assert_eq!(runs, 0, "forced deletion removes the run directories");
 }

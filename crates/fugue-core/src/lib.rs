@@ -1,5 +1,6 @@
 pub mod ask;
 pub mod daemon;
+pub mod roles;
 pub mod server;
 pub mod store;
 pub mod terminal;

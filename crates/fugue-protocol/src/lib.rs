@@ -6,11 +6,13 @@ mod bytes;
 mod escapes;
 pub use escapes::{EscapeError, decode_escapes};
 
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 pub const ENV_SOCKET: &str = "FUGUE_SOCKET";
 pub const ENV_TERMINAL_ID: &str = "FUGUE_TERMINAL_ID";
 pub const ENV_TERMINAL_NAME: &str = "FUGUE_TERMINAL_NAME";
+pub const ENV_ROLE: &str = "FUGUE_ROLE";
+pub const ENV_ROLE_FILE: &str = "FUGUE_ROLE_FILE";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Request {
@@ -39,6 +41,52 @@ pub enum Call {
     Disconnect(Link),
     SetConductor(ConductorParams),
     Ask(AskParams),
+    Roles,
+    RoleShow(RoleName),
+    RoleCreate(RoleParams),
+    RoleWrite(RoleParams),
+    RoleEdit(RoleEditParams),
+    RoleDelete(RoleDeleteParams),
+    RoleAssign(RoleAssignParams),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoleName {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoleParams {
+    pub name: String,
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoleEditParams {
+    pub name: String,
+    pub old: String,
+    pub new: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoleDeleteParams {
+    pub name: String,
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoleAssignParams {
+    pub target: String,
+    pub role: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoleInfo {
+    pub id: String,
+    pub name: String,
+    pub prompt: String,
+    pub used_by: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -72,6 +120,8 @@ pub struct SpawnParams {
     pub cwd: Option<PathBuf>,
     #[serde(default)]
     pub size: Option<TermSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -129,6 +179,8 @@ pub struct TerminalInfo {
     pub status: TerminalStatus,
     #[serde(default)]
     pub is_conductor: bool,
+    #[serde(default)]
+    pub role: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -192,6 +244,7 @@ pub enum EventKind {
     Exited {
         code: Option<u32>,
     },
+    Replaced,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -386,7 +439,8 @@ mod tests {
                 name: "a".into(),
                 command: vec![],
                 cwd: None,
-                size: None
+                size: None,
+                role: None,
             })
         );
     }

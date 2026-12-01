@@ -23,6 +23,9 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (a, b)
     );
 "#,
+    r#"
+    ALTER TABLE terminals ADD COLUMN role TEXT;
+"#,
 ];
 
 pub struct Store {
@@ -103,6 +106,14 @@ impl Store {
         self.conn.execute(
             "UPDATE terminals SET is_conductor = ?2 WHERE id = ?1",
             params![id, enabled],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_role(&self, id: &str, role: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE terminals SET role = ?2 WHERE id = ?1",
+            params![id, role],
         )?;
         Ok(())
     }

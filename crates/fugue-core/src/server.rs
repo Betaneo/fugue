@@ -223,6 +223,7 @@ async fn forward_events(
                 data: data.to_vec(),
             },
             Ok(TermEvent::Exited(code)) => EventKind::Exited { code },
+            Ok(TermEvent::Replaced) => EventKind::Replaced,
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 let (snapshot, fresh) = term.subscribe();
                 events = fresh;
@@ -232,7 +233,7 @@ async fn forward_events(
             }
             Err(broadcast::error::RecvError::Closed) => return,
         };
-        let exited = matches!(kind, EventKind::Exited { .. });
+        let exited = matches!(kind, EventKind::Exited { .. } | EventKind::Replaced);
         let event = Event {
             terminal: term.id.clone(),
             kind,
