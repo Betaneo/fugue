@@ -1,0 +1,22 @@
+#!/bin/sh
+msg_file="$1"
+subject=$(grep -v '^#' "$msg_file" | sed -n '1p')
+
+fail() {
+    printf 'commit-msg: %s\n  got: %s\n  see AGENTS.md#commits\n' "$1" "$subject" >&2
+    exit 1
+}
+
+case "$subject" in
+    Merge\ *|Revert\ *|fixup!\ *|squash!\ *) exit 0 ;;
+esac
+
+types='feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert'
+echo "$subject" | grep -Eq "^($types)(\([a-z0-9-]+\))?!?: [a-z0-9].*[^.]$" \
+    || fail "subject must be '<type>(<scope>): <lowercase subject>' with no trailing period"
+
+[ "${#subject}" -le 72 ] || fail "subject is longer than 72 characters"
+
+if grep -v '^#' "$msg_file" | grep -Eiq '^co-authored-by:|generated with|🤖'; then
+    fail "attribution trailers are not allowed"
+fi
