@@ -1,25 +1,38 @@
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::thread;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use fugue_protocol::{
-    Call, CheckParams, Hello, Outcome, Request, Response, Screen, SendParams, SpawnParams, Target,
-    TerminalInfo, TerminalStatus, decode_escapes,
+    Answer, AskParams, Call, CheckParams, ConductorParams, Hello, Link, Outcome, Peers, Request,
+    Response, Screen, SendParams, SpawnParams, Target, TerminalInfo, TerminalStatus,
+    decode_escapes,
 };
 use serde::de::DeserializeOwned;
+use serde_json::json;
+
+const TIMED_OUT: u8 = 2;
 
 #[derive(Parser)]
 #[command(name = "fugue", version, about = "talk to the fugue daemon")]
 struct Cli {
-    #[arg(help = "daemon socket [default: $XDG_RUNTIME_DIR/fugue/fugue.sock]")]
-    #[arg(long, env = fugue_protocol::ENV_SOCKET, global = true)]
+    #[arg(
+        long,
+        env = fugue_protocol::ENV_SOCKET,
+        global = true,
+        help = "daemon socket [default: $XDG_RUNTIME_DIR/fugue/fugue.sock]"
+    )]
     socket: Option<PathBuf>,
 
-    #[arg(help = "print machine-readable JSON instead of text")]
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        help = "print machine-readable json instead of text"
+    )]
     json: bool,
 
     #[command(subcommand)]
@@ -30,45 +43,95 @@ struct Cli {
 enum Cmd {
     #[command(about = "check that the daemon is reachable and speaks our protocol")]
     Ping,
-    #[command(about = "list terminals")]
+    #[command(
+        about = "list yourself and what you can reach (every terminal when run outside fugue)"
+    )]
     List,
-    #[command(about = "start a terminal running COMMAND (default: your login shell)")]
-    Spawn {
-        name: String,
-        #[arg(long)]
-        cwd: Option<PathBuf>,
-        #[arg(last = true)]
-        command: Vec<String>,
+    #[command(about = "ask a terminal something and wait until it is done")]
+    Ask {
+        #[arg(required_unless_present = "batch", help = "terminal to ask")]
+        target: Option<String>,
+        #[arg(required_unless_present = "batch", help = "the prompt")]
+        prompt: Option<String>,
+        #[arg(
+            long,
+            conflicts_with_all = ["target", "prompt"],
+            help = "ask several terminals in parallel: '{\"name\": \"prompt\", …}'"
+        )]
+        batch: Option<String>,
+        #[arg(
+            long,
+            help = "milliseconds of silence that mean the terminal is done [default: 3000]"
+        )]
+        quiet_ms: Option<u64>,
+        #[arg(
+            long,
+            help = "give up after this many seconds and print what is there (exit 2)"
+        )]
+        timeout: Option<f64>,
+        #[arg(
+            long,
+            help = "print the whole visible screen instead of just the answer"
+        )]
+        screen: bool,
     },
     #[command(about = "print what a terminal is currently showing")]
     Check {
         target: String,
-        #[arg(help = "only the last N non-blank lines")]
-        #[arg(long, short = 'n')]
+        #[arg(long, short = 'n', help = "only the last n non-blank lines")]
         lines: Option<usize>,
     },
-    #[command(about = "type TEXT into a terminal, followed by Enter")]
+    #[command(about = "type text into a terminal, followed by enter")]
     Send {
         target: String,
         text: String,
         #[arg(
-            help = "send TEXT verbatim after decoding escapes (\\n \\r \\t \\e \\\\ \\xNN), no Enter added"
+            long,
+            help = "send text verbatim after decoding escapes (\\n \\r \\t \\e \\\\ \\xNN), no enter added"
         )]
-        #[arg(long)]
         raw: bool,
     },
-    #[command(about = "kill a terminal")]
+    #[command(about = "start a terminal running command (default: your login shell)")]
+    Spawn {
+        name: String,
+        #[arg(long, help = "working directory [default: current directory]")]
+        cwd: Option<PathBuf>,
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    #[command(about = "(conductor) start a teammate connected to you")]
+    Recruit {
+        name: String,
+        #[arg(long, help = "working directory [default: current directory]")]
+        dir: Option<PathBuf>,
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    #[command(about = "(conductor) connect two terminals")]
+    Connect { a: String, b: String },
+    #[command(about = "(conductor) remove the connection between two terminals")]
+    Disconnect { a: String, b: String },
+    #[command(about = "(conductor) stop a teammate and remove it")]
+    Dismiss { target: String },
+    #[command(about = "stop a terminal and remove it")]
     Kill { target: String },
+    #[command(about = "promote or demote a conductor (people only, not agents)")]
+    Conductor {
+        target: String,
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
 }
 
 struct Client {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
     next_id: u64,
+    caller: Option<String>,
 }
 
 impl Client {
-    fn connect(path: &PathBuf) -> Result<Self> {
+    fn connect(path: &Path) -> Result<Self> {
         let stream = UnixStream::connect(path).with_context(|| {
             format!(
                 "cannot reach fugued at {} — is it running? (start it with `fugued`)",
@@ -79,13 +142,20 @@ impl Client {
             reader: BufReader::new(stream.try_clone()?),
             writer: stream,
             next_id: 1,
+            caller: std::env::var(fugue_protocol::ENV_TERMINAL_ID)
+                .ok()
+                .filter(|id| !id.is_empty()),
         })
     }
 
     fn call<T: DeserializeOwned>(&mut self, call: Call) -> Result<T> {
         let id = self.next_id;
         self.next_id += 1;
-        let mut line = serde_json::to_vec(&Request { id, call })?;
+        let mut line = serde_json::to_vec(&Request {
+            id,
+            caller: self.caller.clone(),
+            call,
+        })?;
         line.push(b'\n');
         self.writer.write_all(&line)?;
 
@@ -110,18 +180,109 @@ fn print_json<T: serde::Serialize>(v: &T) -> Result<()> {
     Ok(())
 }
 
-fn run(cli: Cli) -> Result<()> {
+fn describe(info: &TerminalInfo) -> String {
+    let status = match info.status {
+        TerminalStatus::Running => "running".to_owned(),
+        TerminalStatus::Exited { code: Some(c) } => format!("exited {c}"),
+        TerminalStatus::Exited { code: None } => "exited".to_owned(),
+    };
+    let command = if info.command.is_empty() {
+        "<shell>".to_owned()
+    } else {
+        info.command.join(" ")
+    };
+    let role = if info.is_conductor {
+        " · conductor"
+    } else {
+        ""
+    };
+    format!(
+        "{}{role}\n  {status} · {command} · {}",
+        info.name,
+        info.cwd.display()
+    )
+}
+
+fn ask_params(
+    target: &str,
+    prompt: &str,
+    quiet_ms: Option<u64>,
+    timeout: Option<f64>,
+) -> AskParams {
+    AskParams {
+        target: target.to_owned(),
+        prompt: prompt.to_owned(),
+        quiet_ms,
+        timeout_ms: timeout.map(|secs| (secs * 1000.0) as u64),
+    }
+}
+
+fn ask_batch(
+    socket: &Path,
+    batch: &str,
+    quiet_ms: Option<u64>,
+    timeout: Option<f64>,
+) -> Result<bool> {
+    let prompts: BTreeMap<String, String> =
+        serde_json::from_str(batch).context("--batch expects a json object of name → prompt")?;
+    if prompts.is_empty() {
+        bail!("--batch needs at least one terminal");
+    }
+    let handles: Vec<_> = prompts
+        .into_iter()
+        .map(|(name, prompt)| {
+            let socket = socket.to_path_buf();
+            thread::spawn(move || {
+                let answer = Client::connect(&socket).and_then(|mut client| {
+                    client.call::<Answer>(Call::Ask(ask_params(&name, &prompt, quiet_ms, timeout)))
+                });
+                (name, answer)
+            })
+        })
+        .collect();
+
+    let mut timed_out = false;
+    let results: Vec<_> = handles
+        .into_iter()
+        .map(|handle| match handle.join().expect("ask thread panicked") {
+            (name, Ok(answer)) => {
+                timed_out |= answer.timed_out;
+                json!({ "name": name, "output": answer.answer, "timed_out": answer.timed_out })
+            }
+            (name, Err(e)) => json!({ "name": name, "error": format!("{e:#}") }),
+        })
+        .collect();
+    print_json(&results)?;
+    Ok(timed_out)
+}
+
+fn run(cli: Cli) -> Result<ExitCode> {
     let socket = cli
         .socket
         .unwrap_or_else(fugue_protocol::default_socket_path);
-    let mut client = Client::connect(&socket)?;
 
+    if let Cmd::Ask {
+        batch: Some(batch),
+        quiet_ms,
+        timeout,
+        ..
+    } = &cli.cmd
+    {
+        let timed_out = ask_batch(&socket, batch, *quiet_ms, *timeout)?;
+        return Ok(if timed_out {
+            ExitCode::from(TIMED_OUT)
+        } else {
+            ExitCode::SUCCESS
+        });
+    }
+
+    let mut client = Client::connect(&socket)?;
     match cli.cmd {
         Cmd::Ping => {
             let hello: Hello = client.call(Call::Hello)?;
             if hello.protocol_version != fugue_protocol::PROTOCOL_VERSION {
                 bail!(
-                    "daemon speaks protocol v{}, this CLI speaks v{}",
+                    "daemon speaks protocol v{}, this cli speaks v{}",
                     hello.protocol_version,
                     fugue_protocol::PROTOCOL_VERSION
                 );
@@ -135,49 +296,70 @@ fn run(cli: Cli) -> Result<()> {
                 );
             }
         }
+        Cmd::List if client.caller.is_some() => {
+            let peers: Peers = client.call(Call::Peers)?;
+            if cli.json {
+                print_json(&peers)?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            println!("you: {}", describe(&peers.you));
+            if peers.reachable.is_empty() {
+                println!(
+                    "\nno connections yet; a conductor or a person can connect you to others."
+                );
+            } else {
+                println!("\nreachable:");
+                for t in &peers.reachable {
+                    println!("{}", describe(t));
+                }
+            }
+        }
         Cmd::List => {
             let terms: Vec<TerminalInfo> = client.call(Call::List)?;
             if cli.json {
-                return print_json(&terms);
+                print_json(&terms)?;
+                return Ok(ExitCode::SUCCESS);
             }
-            let me = std::env::var(fugue_protocol::ENV_TERMINAL_ID).ok();
             if terms.is_empty() {
                 println!("(no terminals)");
             }
-            for t in terms {
-                let status = match t.status {
-                    TerminalStatus::Running => "running".to_owned(),
-                    TerminalStatus::Exited { code: Some(c) } => format!("exited {c}"),
-                    TerminalStatus::Exited { code: None } => "exited".to_owned(),
-                };
-                let you = if me.as_deref() == Some(&t.id) {
-                    "  (you)"
-                } else {
-                    ""
-                };
-                let cmd = if t.command.is_empty() {
-                    "<shell>".to_owned()
-                } else {
-                    t.command.join(" ")
-                };
-                println!("{}{you}\n  {status} · {cmd} · {}", t.name, t.cwd.display());
+            for t in &terms {
+                println!("{}", describe(t));
             }
         }
-        Cmd::Spawn { name, cwd, command } => {
-            let cwd = match cwd {
-                Some(c) => Some(std::path::absolute(c)?),
-                None => Some(std::env::current_dir()?),
-            };
-            let info: TerminalInfo = client.call(Call::Spawn(SpawnParams {
-                name,
-                command,
-                cwd,
-                size: None,
-            }))?;
+        Cmd::Ask {
+            target,
+            prompt,
+            quiet_ms,
+            timeout,
+            screen,
+            ..
+        } => {
+            let target = target.expect("clap requires a target without --batch");
+            let prompt = prompt.expect("clap requires a prompt without --batch");
+            let answer: Answer =
+                client.call(Call::Ask(ask_params(&target, &prompt, quiet_ms, timeout)))?;
             if cli.json {
-                print_json(&info)?;
+                print_json(&answer)?;
             } else {
-                println!("{}", info.name);
+                println!(
+                    "{}",
+                    if screen {
+                        &answer.screen
+                    } else {
+                        &answer.answer
+                    }
+                );
+                if answer.exited {
+                    eprintln!("fugue: `{}` exited while answering", answer.name);
+                }
+            }
+            if answer.timed_out {
+                eprintln!(
+                    "fugue: `{}` was still busy at the timeout; don't resend, run `fugue check {}` later",
+                    answer.name, answer.name
+                );
+                return Ok(ExitCode::from(TIMED_OUT));
             }
         }
         Cmd::Check { target, lines } => {
@@ -198,16 +380,67 @@ fn run(cli: Cli) -> Result<()> {
             };
             let () = client.call(Call::Send(SendParams { target, data }))?;
         }
-        Cmd::Kill { target } => {
+        Cmd::Spawn { name, cwd, command }
+        | Cmd::Recruit {
+            name,
+            dir: cwd,
+            command,
+        } => {
+            let cwd = match cwd {
+                Some(c) => std::path::absolute(c)?,
+                None => std::env::current_dir()?,
+            };
+            let info: TerminalInfo = client.call(Call::Spawn(SpawnParams {
+                name,
+                command,
+                cwd: Some(cwd),
+                size: None,
+            }))?;
+            if cli.json {
+                print_json(&info)?;
+            } else {
+                println!("{}", info.name);
+            }
+        }
+        Cmd::Connect { a, b } => {
+            let () = client.call(Call::Connect(Link {
+                a: a.clone(),
+                b: b.clone(),
+            }))?;
+            println!("connected `{a}` ↔ `{b}`");
+        }
+        Cmd::Disconnect { a, b } => {
+            let () = client.call(Call::Disconnect(Link {
+                a: a.clone(),
+                b: b.clone(),
+            }))?;
+            println!("disconnected `{a}` and `{b}`");
+        }
+        Cmd::Dismiss { target } | Cmd::Kill { target } => {
             let () = client.call(Call::Kill(Target { target }))?;
         }
+        Cmd::Conductor { target, state } => {
+            let info: TerminalInfo = client.call(Call::SetConductor(ConductorParams {
+                target,
+                enabled: state == "on",
+            }))?;
+            println!(
+                "`{}` is {}",
+                info.name,
+                if info.is_conductor {
+                    "the conductor"
+                } else {
+                    "no longer a conductor"
+                }
+            );
+        }
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn main() -> ExitCode {
     match run(Cli::parse()) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             eprintln!("fugue: {e:#}");
             ExitCode::FAILURE
