@@ -2,12 +2,14 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use fugue_core::{Daemon, DaemonConfig, roles::RoleBook, server, store::Store};
+use fugue_core::{Daemon, DaemonConfig, notes::NoteBook, roles::RoleBook, server, store::Store};
 use fugue_protocol::{
     Answer, AskParams, Attached, Call, CheckParams, ConductorParams, Connection, Event, EventKind,
-    Link, Outcome, Peers, Request, ResizeParams, RoleAssignParams, RoleDeleteParams, RoleInfo,
-    RoleName, RoleParams, Screen, SendParams, ServerMessage, SpawnParams, Target, TermSize,
-    TerminalInfo, TerminalStatus,
+    Link, NoteCreateParams, NoteDeleteParams, NoteEditParams, NoteImportParams, NoteInfo, NoteName,
+    NoteReadParams, NoteStackParams, NoteStyleParams, NoteText, NoteWriteParams, Outcome, Peers,
+    Request, ResizeParams, RoleAssignParams, RoleDeleteParams, RoleInfo, RoleName, RoleParams,
+    Screen, SendParams, ServerMessage, SpawnParams, StackInfo, Target, TermSize, TerminalInfo,
+    TerminalStatus,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -110,12 +112,18 @@ async fn start_daemon() -> (tempfile::TempDir, Conn) {
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("run/fugue.sock");
     let roles = RoleBook::open(&dir.path().join("data")).unwrap();
+    let notes = NoteBook::open(&dir.path().join("data")).unwrap();
     let config = DaemonConfig {
         socket_path: sock.clone(),
         cli_dir: None,
         shell: "/bin/sh".into(),
     };
-    let daemon = Arc::new(Daemon::new(config, Store::in_memory().unwrap(), roles));
+    let daemon = Arc::new(Daemon::new(
+        config,
+        Store::in_memory().unwrap(),
+        roles,
+        notes,
+    ));
     let listener = server::bind(&sock).await.unwrap();
     tokio::spawn(server::serve(listener, daemon));
     let (r, w) = UnixStream::connect(&sock).await.unwrap().into_split();
@@ -555,6 +563,7 @@ async fn ask_gives_up_at_its_timeout() {
         dir.path(),
     )
     .await;
+    c.wait_for("Chatty", "tick").await;
     let answer: Answer = serde_json::from_value(
         c.call(ask_call("Chatty", "hello", 500, Some(800)))
             .await
@@ -568,9 +577,9 @@ async fn ask_gives_up_at_its_timeout() {
 #[tokio::test]
 async fn ask_pastes_when_the_program_asks_for_bracketed_paste() {
     let (dir, mut c) = start_daemon().await;
-    let script = r"printf '\033[?2004h'; stty -echo -icrnl -icanon; cat -v";
+    let script = r"printf '\033[?2004hready\n'; stty -echo -icrnl -icanon; cat -v";
     spawn_info(&mut c, "Paster", &["sh", "-c", script], dir.path()).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    c.wait_for("Paster", "ready").await;
     let answer: Answer = serde_json::from_value(
         c.call(ask_call("Paster", "hi", 300, Some(5_000)))
             .await
@@ -863,7 +872,8 @@ async fn start_persistent(dir: &tempfile::TempDir, tag: &str) -> (Arc<Daemon>, C
     };
     let store = Store::open(&dir.path().join("state.db")).unwrap();
     let roles = RoleBook::open(&dir.path().join("data")).unwrap();
-    let daemon = Arc::new(Daemon::new(config, store, roles));
+    let notes = NoteBook::open(&dir.path().join("data")).unwrap();
+    let daemon = Arc::new(Daemon::new(config, store, roles, notes));
     daemon.restore();
     let listener = server::bind(&sock).await.unwrap();
     tokio::spawn(server::serve(listener, Arc::clone(&daemon)));
@@ -927,4 +937,279 @@ async fn a_restarted_daemon_brings_its_terminals_back() {
         serde_json::from_value(c.call(Call::Connections).await.unwrap()).unwrap();
     assert_eq!(links.len(), 1);
     c.wait_for("Rev", "role=Reviewer").await;
+}
+
+#[tokio::test]
+async fn agents_reach_connected_and_chained_notes_and_respect_locks() {
+    let (dir, mut c) = start_daemon().await;
+    let a = spawn_info(&mut c, "Bach", &["sleep", "300"], dir.path()).await;
+    let b = spawn_info(&mut c, "Ravel", &["sleep", "300"], dir.path()).await;
+
+    let n1: NoteInfo = serde_json::from_value(
+        c.call_as(
+            Some(&a.id),
+            Call::NoteCreate(NoteCreateParams {
+                content: "# Brief\ntodo\ntodo".into(),
+                name: None,
+                color: Some("blue".into()),
+                stack: None,
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(n1.name, "brief");
+    assert_eq!(n1.updated_by.as_deref(), Some("Bach"));
+
+    let n2: NoteInfo = serde_json::from_value(
+        c.call(Call::NoteCreate(NoteCreateParams {
+            content: "chained detail".into(),
+            name: Some("details".into()),
+            color: None,
+            stack: None,
+        }))
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(n2.updated_by.as_deref(), Some("person"));
+
+    c.call(Call::Connect(Link {
+        a: n1.name.clone(),
+        b: n2.name.clone(),
+    }))
+    .await
+    .unwrap();
+
+    let peers_a: Peers =
+        serde_json::from_value(c.call_as(Some(&a.id), Call::Peers).await.unwrap()).unwrap();
+    let names_a: Vec<&str> = peers_a.notes.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names_a, ["brief", "details"]);
+
+    let denied = c
+        .call_as(
+            Some(&b.id),
+            Call::NoteRead(NoteReadParams {
+                name: "brief".into(),
+                offset: None,
+                limit: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(denied.contains("no connection to note"), "{denied}");
+
+    let ambiguous = c
+        .call_as(
+            Some(&a.id),
+            Call::NoteEdit(NoteEditParams {
+                name: "brief".into(),
+                old: "todo".into(),
+                new: "done".into(),
+                all: false,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(ambiguous.contains("2 times"), "{ambiguous}");
+
+    c.call_as(
+        Some(&a.id),
+        Call::NoteEdit(NoteEditParams {
+            name: "brief".into(),
+            old: "todo".into(),
+            new: "done".into(),
+            all: true,
+        }),
+    )
+    .await
+    .unwrap();
+
+    let text: NoteText = serde_json::from_value(
+        c.call_as(
+            Some(&a.id),
+            Call::NoteRead(NoteReadParams {
+                name: "brief".into(),
+                offset: Some(2),
+                limit: Some(2),
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(text.numbered, "[lines 2-3 of 3]\n2\tdone\n3\tdone");
+
+    c.call(Call::NoteStyle(NoteStyleParams {
+        name: "brief".into(),
+        rename: None,
+        color: None,
+        locked: Some(true),
+    }))
+    .await
+    .unwrap();
+
+    let locked_err = c
+        .call_as(
+            Some(&a.id),
+            Call::NoteWrite(NoteWriteParams {
+                name: "brief".into(),
+                content: "overwrite".into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(locked_err, "note is locked");
+
+    let unlock_err = c
+        .call_as(
+            Some(&a.id),
+            Call::NoteStyle(NoteStyleParams {
+                name: "brief".into(),
+                rename: None,
+                color: None,
+                locked: Some(false),
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(unlock_err.contains("only a person"), "{unlock_err}");
+}
+
+#[tokio::test]
+async fn stacking_rewires_connections_and_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, mut c) = start_persistent(&dir, "first").await;
+    let lead = spawn_info(&mut c, "Lead", &["sleep", "300"], dir.path()).await;
+
+    let n1: NoteInfo = serde_json::from_value(
+        c.call_as(
+            Some(&lead.id),
+            Call::NoteCreate(NoteCreateParams {
+                content: "first card".into(),
+                name: Some("card-1".into()),
+                color: None,
+                stack: None,
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let _n2: NoteInfo = serde_json::from_value(
+        c.call(Call::NoteCreate(NoteCreateParams {
+            content: "second card".into(),
+            name: Some("card-2".into()),
+            color: Some("green".into()),
+            stack: Some("sprint".into()),
+        }))
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+
+    let stacked: NoteInfo = serde_json::from_value(
+        c.call(Call::NoteStack(NoteStackParams {
+            name: n1.name.clone(),
+            stack: Some("sprint".into()),
+        }))
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let stack_id = stacked.stack_id.clone().expect("note is in a stack");
+
+    let peers: Peers =
+        serde_json::from_value(c.call_as(Some(&lead.id), Call::Peers).await.unwrap()).unwrap();
+    let note_names: Vec<&str> = peers.notes.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(note_names, ["card-1", "card-2"]);
+    assert_eq!(peers.stacks.len(), 1);
+    assert_eq!(peers.stacks[0].id, stack_id);
+
+    first.shutdown();
+
+    let (_second, mut c) = start_persistent(&dir, "second").await;
+    let peers: Peers =
+        serde_json::from_value(c.call_as(Some(&lead.id), Call::Peers).await.unwrap()).unwrap();
+    let note_names: Vec<&str> = peers.notes.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(note_names, ["card-1", "card-2"]);
+
+    let freed: NoteInfo = serde_json::from_value(
+        c.call(Call::NoteUnstack(NoteName {
+            name: "card-1".into(),
+        }))
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(freed.stack_id.is_none());
+
+    let deleted: Vec<String> = serde_json::from_value(
+        c.call(Call::NoteDelete(NoteDeleteParams {
+            name: None,
+            stack: Some("sprint".into()),
+        }))
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(deleted, ["card-2"]);
+
+    let stacks: Vec<StackInfo> =
+        serde_json::from_value(c.call(Call::Stacks).await.unwrap()).unwrap();
+    assert!(stacks.is_empty());
+}
+
+#[tokio::test]
+async fn importing_links_or_copies_files_over_the_socket() {
+    let (dir, mut c) = start_daemon().await;
+    let lead = spawn_info(&mut c, "Lead", &["sleep", "300"], dir.path()).await;
+    let file = dir.path().join("plan.md");
+    std::fs::write(&file, "# Plan\nstep 1\n").unwrap();
+
+    let linked: NoteInfo = serde_json::from_value(
+        c.call_as(
+            Some(&lead.id),
+            Call::NoteImport(NoteImportParams {
+                path: file.clone(),
+                copy: false,
+                name: None,
+                color: None,
+                stack: None,
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(linked.name, "plan");
+    assert!(linked.linked_file.is_some());
+
+    c.call_as(
+        Some(&lead.id),
+        Call::NoteEdit(NoteEditParams {
+            name: "plan".into(),
+            old: "step 1".into(),
+            new: "step one".into(),
+            all: false,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "# Plan\nstep one\n"
+    );
+
+    c.call_as(
+        Some(&lead.id),
+        Call::NoteDelete(NoteDeleteParams {
+            name: Some("plan".into()),
+            stack: None,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(file.exists(), "linked file survives note deletion");
 }

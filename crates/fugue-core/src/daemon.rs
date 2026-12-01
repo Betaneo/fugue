@@ -1,16 +1,19 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use fugue_protocol::{
     Call, CheckParams, ConductorParams, Connection, ENV_SOCKET, ENV_TERMINAL_ID, ENV_TERMINAL_NAME,
-    ErrorBody, ErrorCode, Hello, Link, PROTOCOL_VERSION, Peers, ResizeParams, RoleAssignParams,
-    RoleDeleteParams, RoleEditParams, RoleInfo, RoleName, RoleParams, SendParams, SpawnParams,
-    Target, TermSize, TerminalInfo,
+    ErrorBody, ErrorCode, Hello, Link, NoteCreateParams, NoteDeleteParams, NoteEditParams,
+    NoteImportParams, NoteName, NoteReadParams, NoteStackParams, NoteStyleParams, NoteText,
+    NoteWriteParams, PROTOCOL_VERSION, Peers, ResizeParams, RoleAssignParams, RoleDeleteParams,
+    RoleEditParams, RoleInfo, RoleName, RoleParams, SendParams, SpawnParams, Target, TermSize,
+    TerminalInfo,
 };
 use serde_json::Value;
 use tokio::sync::broadcast;
 
+use crate::notes::{NoteBook, NoteMeta, StackMeta, number_lines};
 use crate::roles::{Role, RoleBook};
 use crate::shell::wrap_in_shell;
 use crate::store::{Store, TerminalRecord, order_pair};
@@ -30,6 +33,7 @@ pub struct Daemon {
     terminals: Mutex<Vec<Arc<Terminal>>>,
     connections: Mutex<BTreeSet<(String, String)>>,
     roles: RoleBook,
+    notes: NoteBook,
 }
 
 type CallResult = Result<Value, ErrorBody>;
@@ -63,6 +67,18 @@ fn role_error(e: anyhow::Error) -> ErrorBody {
     error_body(code, message)
 }
 
+fn note_error(e: anyhow::Error) -> ErrorBody {
+    let message = format!("{e:#}");
+    let code = if message.starts_with("no note named") || message.starts_with("no stack named") {
+        ErrorCode::NotFound
+    } else if message == "note is locked" {
+        ErrorCode::Locked
+    } else {
+        ErrorCode::BadRequest
+    };
+    error_body(code, message)
+}
+
 fn require_conductor_if_agent(caller: Option<&Terminal>) -> Result<(), ErrorBody> {
     caller.map_or(Ok(()), require_conductor)
 }
@@ -81,7 +97,7 @@ fn require_conductor(caller: &Terminal) -> Result<(), ErrorBody> {
 }
 
 impl Daemon {
-    pub fn new(config: DaemonConfig, store: Store, roles: RoleBook) -> Self {
+    pub fn new(config: DaemonConfig, store: Store, roles: RoleBook, notes: NoteBook) -> Self {
         Self {
             socket_path: config.socket_path,
             cli_dir: config.cli_dir,
@@ -90,6 +106,7 @@ impl Daemon {
             terminals: Mutex::new(Vec::new()),
             connections: Mutex::new(BTreeSet::new()),
             roles,
+            notes,
         }
     }
 
@@ -139,12 +156,18 @@ impl Daemon {
             }
         }
 
-        let ids: HashSet<&str> = restored.iter().map(|t| t.id.as_str()).collect();
+        let mut ids: HashSet<String> = restored.iter().map(|t| t.id.clone()).collect();
+        if let Ok(notes) = self.notes.list() {
+            ids.extend(notes.into_iter().map(|n| n.id));
+        }
+        if let Ok(stacks) = self.notes.stacks() {
+            ids.extend(stacks.into_iter().map(|s| s.id));
+        }
         let links = self.store.lock().unwrap().connections().unwrap_or_default();
         {
             let mut connections = self.connections.lock().unwrap();
             for (a, b) in links {
-                if ids.contains(a.as_str()) && ids.contains(b.as_str()) {
+                if ids.contains(&a) && ids.contains(&b) {
                     connections.insert((a, b));
                 } else if let Err(e) = self.store.lock().unwrap().delete_connection(&a, &b) {
                     tracing::warn!(error = %e, "could not drop a stale connection");
@@ -173,9 +196,24 @@ impl Daemon {
                         "peers is asked from inside a fugue terminal",
                     )
                 })?;
+                let (note_ids, _) = self.reachable_notes_and_stacks(&you.id);
+                let notes = self
+                    .notes
+                    .list()
+                    .map_err(note_error)?
+                    .into_iter()
+                    .filter(|n| note_ids.contains(&n.id))
+                    .collect::<Vec<_>>();
+                let notes = self.notes.infos(&notes).map_err(note_error)?;
+                let stacks = self
+                    .notes
+                    .stack_infos(Some(&note_ids))
+                    .map_err(note_error)?;
                 encode_result(Peers {
                     you: you.info(),
                     reachable: self.reachable_from(&you.id),
+                    notes,
+                    stacks,
                 })
             }
             Call::Connections => encode_result(self.connection_list()),
@@ -228,7 +266,7 @@ impl Daemon {
                     require_conductor(c)?;
                 }
                 let (a, b) = self.find_pair(&a, &b)?;
-                self.link(&a.id, &b.id);
+                self.link(&a, &b);
                 Ok(Value::Null)
             }
             Call::Disconnect(Link { a, b }) => {
@@ -236,7 +274,7 @@ impl Daemon {
                     require_conductor(c)?;
                 }
                 let (a, b) = self.find_pair(&a, &b)?;
-                self.unlink(&a.id, &b.id);
+                self.unlink(&a, &b);
                 Ok(Value::Null)
             }
             Call::SetConductor(ConductorParams { target, enabled }) => {
@@ -296,6 +334,181 @@ impl Daemon {
                     .transpose()?;
                 encode_result(self.restart_with_role(&term, role)?)
             }
+            Call::Notes => {
+                let all = self.notes.list().map_err(note_error)?;
+                let visible = match caller {
+                    Some(c) => {
+                        let (ids, _) = self.reachable_notes_and_stacks(&c.id);
+                        all.into_iter().filter(|n| ids.contains(&n.id)).collect()
+                    }
+                    None => all,
+                };
+                encode_result(self.notes.infos(&visible).map_err(note_error)?)
+            }
+            Call::Stacks => {
+                let stacks = match caller {
+                    Some(c) => {
+                        let (ids, _) = self.reachable_notes_and_stacks(&c.id);
+                        self.notes.stack_infos(Some(&ids)).map_err(note_error)?
+                    }
+                    None => self.notes.stack_infos(None).map_err(note_error)?,
+                };
+                encode_result(stacks)
+            }
+            Call::NoteCreate(NoteCreateParams {
+                content,
+                name,
+                color,
+                stack,
+            }) => {
+                let by = caller.map(|c| c.name.as_str()).unwrap_or("person");
+                let meta = self
+                    .notes
+                    .create(
+                        &content,
+                        name.as_deref(),
+                        color.as_deref(),
+                        stack.as_deref(),
+                        Some(by),
+                    )
+                    .map_err(note_error)?;
+                if let Some(c) = caller {
+                    let target = meta.stack_id.as_deref().unwrap_or(&meta.id);
+                    self.link(&c.id, target);
+                }
+                encode_result(self.notes.info(&meta))
+            }
+            Call::NoteImport(NoteImportParams {
+                path,
+                copy,
+                name,
+                color,
+                stack,
+            }) => {
+                let by = caller.map(|c| c.name.as_str()).unwrap_or("person");
+                let path = expand_home(path);
+                let meta = self
+                    .notes
+                    .import(
+                        &path,
+                        copy,
+                        name.as_deref(),
+                        color.as_deref(),
+                        stack.as_deref(),
+                        Some(by),
+                    )
+                    .map_err(note_error)?;
+                if let Some(c) = caller {
+                    let target = meta.stack_id.as_deref().unwrap_or(&meta.id);
+                    self.link(&c.id, target);
+                }
+                encode_result(self.notes.info(&meta))
+            }
+            Call::NoteRead(NoteReadParams {
+                name,
+                offset,
+                limit,
+            }) => {
+                let meta = self.reach_note(caller, &name)?;
+                let content = self.notes.content(&meta).map_err(note_error)?;
+                let numbered = number_lines(&content, offset, limit);
+                encode_result(NoteText {
+                    note: self.notes.info(&meta),
+                    content,
+                    numbered,
+                })
+            }
+            Call::NoteWrite(NoteWriteParams { name, content }) => {
+                let meta = self.reach_note(caller, &name)?;
+                let by = caller.map(|c| c.name.as_str()).unwrap_or("person");
+                let updated = self
+                    .notes
+                    .write(&meta.id, &content, Some(by))
+                    .map_err(note_error)?;
+                encode_result(self.notes.info(&updated))
+            }
+            Call::NoteEdit(NoteEditParams {
+                name,
+                old,
+                new,
+                all,
+            }) => {
+                let meta = self.reach_note(caller, &name)?;
+                let by = caller.map(|c| c.name.as_str()).unwrap_or("person");
+                let updated = self
+                    .notes
+                    .edit(&meta.id, &old, &new, all, Some(by))
+                    .map_err(note_error)?;
+                encode_result(self.notes.info(&updated))
+            }
+            Call::NoteStyle(NoteStyleParams {
+                name,
+                rename,
+                color,
+                locked,
+            }) => {
+                let meta = self.reach_note(caller, &name)?;
+                if locked.is_some() && caller.is_some() {
+                    return Err(error_body(
+                        ErrorCode::BadRequest,
+                        "only a person can lock or unlock a note",
+                    ));
+                }
+                let updated = self
+                    .notes
+                    .style(&meta.id, rename.as_deref(), color.as_deref(), locked)
+                    .map_err(note_error)?;
+                encode_result(self.notes.info(&updated))
+            }
+            Call::NoteStack(NoteStackParams { name, stack }) => {
+                let meta = self.reach_note(caller, &name)?;
+                let (updated, target_stack, removed) = self
+                    .notes
+                    .stack(&meta.id, stack.as_deref())
+                    .map_err(note_error)?;
+                self.rewire_connections(&updated.id, &target_stack.id);
+                if let Some(old_stack) = removed {
+                    self.drop_connections_of(&old_stack.id);
+                }
+                encode_result(self.notes.info(&updated))
+            }
+            Call::NoteUnstack(NoteName { name }) => {
+                let meta = self.reach_note(caller, &name)?;
+                let (updated, removed) = self.notes.unstack(&meta.id).map_err(note_error)?;
+                if let Some(old_stack) = removed {
+                    self.rewire_connections(&old_stack.id, &updated.id);
+                } else if let Some(c) = caller {
+                    self.link(&c.id, &updated.id);
+                }
+                encode_result(self.notes.info(&updated))
+            }
+            Call::NoteDelete(NoteDeleteParams { name, stack }) => match (name, stack) {
+                (Some(name), None) => {
+                    let meta = self.reach_note(caller, &name)?;
+                    let (deleted, removed_stack) =
+                        self.notes.delete(&meta.id).map_err(note_error)?;
+                    self.drop_connections_of(&deleted.id);
+                    if let Some(stack) = removed_stack {
+                        self.drop_connections_of(&stack.id);
+                    }
+                    encode_result(vec![deleted.name])
+                }
+                (None, Some(stack_name)) => {
+                    let stack = self.reach_stack(caller, &stack_name)?;
+                    let (deleted_stack, members) =
+                        self.notes.delete_stack(&stack.id).map_err(note_error)?;
+                    self.drop_connections_of(&deleted_stack.id);
+                    for member in &members {
+                        self.drop_connections_of(&member.id);
+                    }
+                    let names: Vec<String> = members.into_iter().map(|m| m.name).collect();
+                    encode_result(names)
+                }
+                _ => Err(error_body(
+                    ErrorCode::BadRequest,
+                    "pass either a note name or --stack",
+                )),
+            },
             Call::Attach(_) | Call::Detach(_) | Call::Ask(_) => Err(error_body(
                 ErrorCode::BadRequest,
                 "attach, detach and ask need a streaming connection",
@@ -372,15 +585,178 @@ impl Daemon {
             })
     }
 
-    fn find_pair(&self, a: &str, b: &str) -> Result<(Arc<Terminal>, Arc<Terminal>), ErrorBody> {
-        let (a, b) = (self.find_terminal(a)?, self.find_terminal(b)?);
-        if a.id == b.id {
+    fn find_node(&self, target: &str) -> Result<String, ErrorBody> {
+        {
+            let terms = self.terminals.lock().unwrap();
+            if let Some(t) = terms.iter().find(|t| t.id == target) {
+                return Ok(t.id.clone());
+            }
+        }
+        let notes = self.notes.list().unwrap_or_default();
+        if let Some(n) = notes.iter().find(|n| n.id == target) {
+            return Ok(n.stack_id.clone().unwrap_or_else(|| n.id.clone()));
+        }
+        let stacks = self.notes.stacks().unwrap_or_default();
+        if let Some(s) = stacks.iter().find(|s| s.id == target) {
+            return Ok(s.id.clone());
+        }
+        {
+            let terms = self.terminals.lock().unwrap();
+            if let Some(t) = terms.iter().find(|t| t.name == target) {
+                return Ok(t.id.clone());
+            }
+        }
+        if let Some(n) = notes.iter().find(|n| n.name == target) {
+            return Ok(n.stack_id.clone().unwrap_or_else(|| n.id.clone()));
+        }
+        if let Some(s) = stacks.iter().find(|s| s.name == target) {
+            return Ok(s.id.clone());
+        }
+        Err(error_body(
+            ErrorCode::NotFound,
+            format!("no terminal, note or stack named or with id `{target}`"),
+        ))
+    }
+
+    fn find_pair(&self, a: &str, b: &str) -> Result<(String, String), ErrorBody> {
+        let (a, b) = (self.find_node(a)?, self.find_node(b)?);
+        if a == b {
             return Err(error_body(
                 ErrorCode::BadRequest,
-                "a terminal cannot be connected to itself",
+                "a node cannot be connected to itself",
             ));
         }
         Ok((a, b))
+    }
+
+    fn reachable_notes_and_stacks(&self, caller_id: &str) -> (HashSet<String>, HashSet<String>) {
+        let notes = self.notes.list().unwrap_or_default();
+        let stacks = self.notes.stacks().unwrap_or_default();
+        let note_ids: HashSet<String> = notes.iter().map(|n| n.id.clone()).collect();
+        let stack_ids: HashSet<String> = stacks.iter().map(|s| s.id.clone()).collect();
+        let mut notes_by_stack: HashMap<String, Vec<String>> = HashMap::new();
+        let mut stack_of_note: HashMap<String, String> = HashMap::new();
+        for note in &notes {
+            if let Some(sid) = &note.stack_id {
+                notes_by_stack
+                    .entry(sid.clone())
+                    .or_default()
+                    .push(note.id.clone());
+                stack_of_note.insert(note.id.clone(), sid.clone());
+            }
+        }
+
+        let mut adj: HashMap<String, Vec<String>> = HashMap::new();
+        for (a, b) in self.connections.lock().unwrap().iter() {
+            adj.entry(a.clone()).or_default().push(b.clone());
+            adj.entry(b.clone()).or_default().push(a.clone());
+        }
+
+        let is_note_or_stack = |id: &str| note_ids.contains(id) || stack_ids.contains(id);
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut queue: VecDeque<String> = VecDeque::new();
+        if let Some(neighbours) = adj.get(caller_id) {
+            for next in neighbours {
+                if is_note_or_stack(next) && visited.insert(next.clone()) {
+                    queue.push_back(next.clone());
+                }
+            }
+        }
+
+        let mut reachable_notes = HashSet::new();
+        let mut reachable_stacks = HashSet::new();
+        while let Some(node) = queue.pop_front() {
+            if note_ids.contains(&node) {
+                reachable_notes.insert(node.clone());
+                if let Some(sid) = stack_of_note.get(&node)
+                    && visited.insert(sid.clone())
+                {
+                    queue.push_back(sid.clone());
+                }
+            } else if stack_ids.contains(&node) {
+                reachable_stacks.insert(node.clone());
+                if let Some(members) = notes_by_stack.get(&node) {
+                    for member in members {
+                        if visited.insert(member.clone()) {
+                            queue.push_back(member.clone());
+                        }
+                    }
+                }
+            }
+            if let Some(neighbours) = adj.get(&node) {
+                for next in neighbours {
+                    if is_note_or_stack(next) && visited.insert(next.clone()) {
+                        queue.push_back(next.clone());
+                    }
+                }
+            }
+        }
+        (reachable_notes, reachable_stacks)
+    }
+
+    fn reach_note(&self, caller: Option<&Terminal>, name: &str) -> Result<NoteMeta, ErrorBody> {
+        let note = self.notes.find(name).map_err(note_error)?;
+        if let Some(c) = caller {
+            let (reachable, _) = self.reachable_notes_and_stacks(&c.id);
+            if !reachable.contains(&note.id) {
+                return Err(error_body(
+                    ErrorCode::NotConnected,
+                    format!("no connection to note `{}`; connect to it first", note.name),
+                ));
+            }
+        }
+        Ok(note)
+    }
+
+    fn reach_stack(&self, caller: Option<&Terminal>, name: &str) -> Result<StackMeta, ErrorBody> {
+        let stack = self.notes.find_stack(name).map_err(note_error)?;
+        if let Some(c) = caller {
+            let (_, reachable) = self.reachable_notes_and_stacks(&c.id);
+            if !reachable.contains(&stack.id) {
+                return Err(error_body(
+                    ErrorCode::NotConnected,
+                    format!(
+                        "no connection to stack `{}`; connect to it first",
+                        stack.name
+                    ),
+                ));
+            }
+        }
+        Ok(stack)
+    }
+
+    fn rewire_connections(&self, from_id: &str, to_id: &str) {
+        let peers: Vec<String> = {
+            let connections = self.connections.lock().unwrap();
+            connections
+                .iter()
+                .filter_map(|(a, b)| {
+                    if a == from_id {
+                        Some(b.clone())
+                    } else if b == from_id {
+                        Some(a.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        for peer in peers {
+            self.unlink(from_id, &peer);
+            if peer != to_id {
+                self.link(&peer, to_id);
+            }
+        }
+    }
+
+    fn drop_connections_of(&self, id: &str) {
+        self.connections
+            .lock()
+            .unwrap()
+            .retain(|(a, b)| a != id && b != id);
+        if let Err(e) = self.store.lock().unwrap().delete_connections_of(id) {
+            tracing::warn!(error = %e, "could not delete connections");
+        }
     }
 
     fn role_info(&self, role: &Role) -> RoleInfo {

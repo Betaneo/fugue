@@ -6,7 +6,7 @@ mod bytes;
 mod escapes;
 pub use escapes::{EscapeError, decode_escapes};
 
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 pub const ENV_SOCKET: &str = "FUGUE_SOCKET";
 pub const ENV_TERMINAL_ID: &str = "FUGUE_TERMINAL_ID";
@@ -48,6 +48,129 @@ pub enum Call {
     RoleEdit(RoleEditParams),
     RoleDelete(RoleDeleteParams),
     RoleAssign(RoleAssignParams),
+    Notes,
+    Stacks,
+    NoteCreate(NoteCreateParams),
+    NoteImport(NoteImportParams),
+    NoteRead(NoteReadParams),
+    NoteWrite(NoteWriteParams),
+    NoteEdit(NoteEditParams),
+    NoteStyle(NoteStyleParams),
+    NoteStack(NoteStackParams),
+    NoteUnstack(NoteName),
+    NoteDelete(NoteDeleteParams),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NoteName {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NoteCreateParams {
+    #[serde(default)]
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NoteImportParams {
+    pub path: PathBuf,
+    #[serde(default)]
+    pub copy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NoteReadParams {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NoteWriteParams {
+    pub name: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NoteEditParams {
+    pub name: String,
+    pub old: String,
+    pub new: String,
+    #[serde(default)]
+    pub all: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NoteStyleParams {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NoteStackParams {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NoteDeleteParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NoteInfo {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    pub fixed_name: bool,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_file: Option<PathBuf>,
+    pub updated_at: u64,
+    pub updated_by: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StackInfo {
+    pub id: String,
+    pub name: String,
+    pub note_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NoteText {
+    pub note: NoteInfo,
+    pub content: String,
+    pub numbered: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -187,6 +310,10 @@ pub struct TerminalInfo {
 pub struct Peers {
     pub you: TerminalInfo,
     pub reachable: Vec<TerminalInfo>,
+    #[serde(default)]
+    pub notes: Vec<NoteInfo>,
+    #[serde(default)]
+    pub stacks: Vec<StackInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -284,6 +411,7 @@ pub enum ErrorCode {
     Internal,
     NotConnected,
     NotConductor,
+    Locked,
 }
 
 pub fn default_socket_path() -> PathBuf {
@@ -443,5 +571,22 @@ mod tests {
                 role: None,
             })
         );
+    }
+
+    #[test]
+    fn note_calls_round_trip_on_protocol_v5() {
+        assert_eq!(PROTOCOL_VERSION, 5);
+        let call = Call::NoteEdit(NoteEditParams {
+            name: "brief".into(),
+            old: "a".into(),
+            new: "b".into(),
+            all: true,
+        });
+        let v = serde_json::to_value(&call).unwrap();
+        assert_eq!(
+            v,
+            json!({"method": "note_edit", "params": {"name": "brief", "old": "a", "new": "b", "all": true}})
+        );
+        assert_eq!(serde_json::from_value::<Call>(v).unwrap(), call);
     }
 }

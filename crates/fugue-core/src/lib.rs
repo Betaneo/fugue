@@ -1,8 +1,10 @@
 pub mod ask;
 pub mod daemon;
+pub mod notes;
 pub mod roles;
 pub mod server;
 pub mod shell;
+pub mod slug;
 pub mod store;
 pub mod terminal;
 
