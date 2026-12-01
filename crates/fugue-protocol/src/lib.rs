@@ -6,7 +6,7 @@ mod bytes;
 mod escapes;
 pub use escapes::{EscapeError, decode_escapes};
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 pub const ENV_SOCKET: &str = "FUGUE_SOCKET";
 pub const ENV_TERMINAL_ID: &str = "FUGUE_TERMINAL_ID";
@@ -15,6 +15,8 @@ pub const ENV_TERMINAL_NAME: &str = "FUGUE_TERMINAL_NAME";
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Request {
     pub id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
     #[serde(flatten)]
     pub call: Call,
 }
@@ -31,6 +33,34 @@ pub enum Call {
     Attach(Target),
     Detach(Target),
     Resize(ResizeParams),
+    Peers,
+    Connections,
+    Connect(Link),
+    Disconnect(Link),
+    SetConductor(ConductorParams),
+    Ask(AskParams),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Link {
+    pub a: String,
+    pub b: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConductorParams {
+    pub target: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AskParams {
+    pub target: String,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -97,6 +127,30 @@ pub struct TerminalInfo {
     pub command: Vec<String>,
     pub cwd: PathBuf,
     pub status: TerminalStatus,
+    #[serde(default)]
+    pub is_conductor: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Peers {
+    pub you: TerminalInfo,
+    pub reachable: Vec<TerminalInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Connection {
+    pub a: String,
+    pub b: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Answer {
+    pub name: String,
+    pub answer: String,
+    pub screen: String,
+    pub elapsed_ms: u64,
+    pub timed_out: bool,
+    pub exited: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,6 +229,8 @@ pub enum ErrorCode {
     SpawnFailed,
     Io,
     Internal,
+    NotConnected,
+    NotConductor,
 }
 
 pub fn default_socket_path() -> PathBuf {
@@ -202,6 +258,7 @@ mod tests {
     fn request_wire_shape() {
         let req = Request {
             id: 7,
+            caller: None,
             call: Call::Check(CheckParams {
                 target: "Bach".into(),
                 lines: Some(5),
@@ -219,10 +276,32 @@ mod tests {
     fn unit_call_has_no_params() {
         let v = serde_json::to_value(Request {
             id: 1,
+            caller: None,
             call: Call::List,
         })
         .unwrap();
         assert_eq!(v, json!({"id": 1, "method": "list"}));
+    }
+
+    #[test]
+    fn caller_travels_beside_the_call() {
+        let req = Request {
+            id: 4,
+            caller: Some("t1".into()),
+            call: Call::Ask(AskParams {
+                target: "Bach".into(),
+                prompt: "hi".into(),
+                quiet_ms: None,
+                timeout_ms: Some(1000),
+            }),
+        };
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(
+            v,
+            json!({"id": 4, "caller": "t1", "method": "ask",
+                   "params": {"target": "Bach", "prompt": "hi", "timeout_ms": 1000}})
+        );
+        assert_eq!(serde_json::from_value::<Request>(v).unwrap(), req);
     }
 
     #[test]

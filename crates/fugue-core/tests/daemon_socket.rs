@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 
 use fugue_core::{Daemon, server, store::Store};
 use fugue_protocol::{
-    Attached, Call, CheckParams, Event, EventKind, Outcome, Request, ResizeParams, Screen,
-    SendParams, ServerMessage, SpawnParams, Target, TermSize, TerminalInfo, TerminalStatus,
+    Answer, AskParams, Attached, Call, CheckParams, ConductorParams, Connection, Event, EventKind,
+    Link, Outcome, Peers, Request, ResizeParams, Screen, SendParams, ServerMessage, SpawnParams,
+    Target, TermSize, TerminalInfo, TerminalStatus,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -21,8 +22,17 @@ struct Conn {
 
 impl Conn {
     async fn call(&mut self, call: Call) -> Result<Value, String> {
+        self.call_as(None, call).await
+    }
+
+    async fn call_as(&mut self, caller: Option<&str>, call: Call) -> Result<Value, String> {
         self.id += 1;
-        let mut line = serde_json::to_vec(&Request { id: self.id, call }).unwrap();
+        let mut line = serde_json::to_vec(&Request {
+            id: self.id,
+            caller: caller.map(str::to_owned),
+            call,
+        })
+        .unwrap();
         line.push(b'\n');
         self.w.write_all(&line).await.unwrap();
         loop {
@@ -345,4 +355,228 @@ async fn resize_changes_the_screen_size() {
         }))
         .await;
     assert!(zero.is_err());
+}
+
+async fn spawn_info(c: &mut Conn, name: &str, cmd: &[&str], cwd: &std::path::Path) -> TerminalInfo {
+    serde_json::from_value(c.call(spawn_call(name, cmd, cwd)).await.unwrap()).unwrap()
+}
+
+fn ask_call(target: &str, prompt: &str, quiet_ms: u64, timeout_ms: Option<u64>) -> Call {
+    Call::Ask(AskParams {
+        target: target.into(),
+        prompt: prompt.into(),
+        quiet_ms: Some(quiet_ms),
+        timeout_ms,
+    })
+}
+
+fn conductor(target: &str, enabled: bool) -> Call {
+    Call::SetConductor(ConductorParams {
+        target: target.into(),
+        enabled,
+    })
+}
+
+#[tokio::test]
+async fn terminals_only_reach_what_they_are_connected_to() {
+    let (dir, mut c) = start_daemon().await;
+    let a = spawn_info(&mut c, "A", &["sleep", "30"], dir.path()).await;
+    spawn_info(&mut c, "B", &["sleep", "30"], dir.path()).await;
+    let check_b = || {
+        Call::Check(CheckParams {
+            target: "B".into(),
+            lines: None,
+        })
+    };
+
+    let refused = c.call_as(Some(&a.id), check_b()).await.unwrap_err();
+    assert!(refused.contains("no connection to `B`"), "{refused}");
+    c.call_as(
+        Some(&a.id),
+        Call::Check(CheckParams {
+            target: "A".into(),
+            lines: None,
+        }),
+    )
+    .await
+    .expect("a terminal can always read itself");
+
+    c.call(Call::Connect(Link {
+        a: "A".into(),
+        b: "B".into(),
+    }))
+    .await
+    .unwrap();
+    c.call_as(Some(&a.id), check_b()).await.unwrap();
+    let peers: Peers =
+        serde_json::from_value(c.call_as(Some(&a.id), Call::Peers).await.unwrap()).unwrap();
+    assert_eq!(peers.you.name, "A");
+    assert_eq!(
+        peers
+            .reachable
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
+        ["B"]
+    );
+
+    c.call(Call::Disconnect(Link {
+        a: "B".into(),
+        b: "A".into(),
+    }))
+    .await
+    .unwrap();
+    assert!(c.call_as(Some(&a.id), check_b()).await.is_err());
+
+    let unknown = c.call_as(Some("ghost"), Call::List).await.unwrap_err();
+    assert!(unknown.contains("not known"), "{unknown}");
+}
+
+#[tokio::test]
+async fn only_a_conductor_recruits_wires_and_dismisses() {
+    let (dir, mut c) = start_daemon().await;
+    let lead = spawn_info(&mut c, "Lead", &["sleep", "30"], dir.path()).await;
+    let lead_id = Some(lead.id.as_str());
+
+    let refused = c
+        .call_as(lead_id, spawn_call("Help", &["sleep", "30"], dir.path()))
+        .await
+        .unwrap_err();
+    assert!(refused.contains("not the conductor"), "{refused}");
+    assert!(
+        c.call_as(lead_id, conductor("Lead", true)).await.is_err(),
+        "agents cannot promote themselves"
+    );
+
+    let promoted: TerminalInfo =
+        serde_json::from_value(c.call(conductor("Lead", true)).await.unwrap()).unwrap();
+    assert!(promoted.is_conductor);
+
+    let help: TerminalInfo = serde_json::from_value(
+        c.call_as(lead_id, spawn_call("Help", &["sleep", "30"], dir.path()))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let links: Vec<Connection> =
+        serde_json::from_value(c.call(Call::Connections).await.unwrap()).unwrap();
+    assert_eq!(links.len(), 1, "a recruit is connected to its conductor");
+    assert!([&links[0].a, &links[0].b].contains(&&help.id));
+
+    let own = c
+        .call_as(
+            lead_id,
+            Call::Kill(Target {
+                target: "Lead".into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(own.contains("cannot dismiss itself"), "{own}");
+    c.call_as(
+        lead_id,
+        Call::Kill(Target {
+            target: "Help".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    let links: Vec<Connection> =
+        serde_json::from_value(c.call(Call::Connections).await.unwrap()).unwrap();
+    assert!(links.is_empty(), "dismissing drops the connection");
+}
+
+#[tokio::test]
+async fn ask_waits_for_silence_and_returns_only_the_answer() {
+    let (dir, mut c) = start_daemon().await;
+    spawn_info(
+        &mut c,
+        "Shell",
+        &["bash", "--norc", "--noprofile"],
+        dir.path(),
+    )
+    .await;
+    c.wait_for("Shell", "$").await;
+
+    let answer: Answer = serde_json::from_value(
+        c.call(ask_call("Shell", "sleep 0.4; echo ask-ok", 1_000, None))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(answer.answer.contains("ask-ok"), "{answer:?}");
+    assert!(
+        !answer.answer.contains("sleep 0.4"),
+        "the echoed prompt is not part of the answer: {answer:?}"
+    );
+    assert!(
+        answer.elapsed_ms >= 1_400,
+        "waited for the command and the quiet period: {answer:?}"
+    );
+    assert!(!answer.timed_out && !answer.exited);
+}
+
+#[tokio::test]
+async fn ask_gives_up_at_its_timeout() {
+    let (dir, mut c) = start_daemon().await;
+    spawn_info(
+        &mut c,
+        "Chatty",
+        &["sh", "-c", "while :; do echo tick; sleep 0.1; done"],
+        dir.path(),
+    )
+    .await;
+    let answer: Answer = serde_json::from_value(
+        c.call(ask_call("Chatty", "hello", 500, Some(800)))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(answer.timed_out, "{answer:?}");
+    assert!(answer.elapsed_ms < 3_000, "{answer:?}");
+}
+
+#[tokio::test]
+async fn ask_pastes_when_the_program_asks_for_bracketed_paste() {
+    let (dir, mut c) = start_daemon().await;
+    let script = r"printf '\033[?2004h'; stty -echo -icrnl -icanon; cat -v";
+    spawn_info(&mut c, "Paster", &["sh", "-c", script], dir.path()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let answer: Answer = serde_json::from_value(
+        c.call(ask_call("Paster", "hi", 300, Some(5_000)))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(answer.screen.contains("^[[200~hi^[[201~^M"), "{answer:?}");
+}
+
+#[tokio::test]
+async fn ask_notices_when_the_target_exits() {
+    let (dir, mut c) = start_daemon().await;
+    spawn_info(
+        &mut c,
+        "Once",
+        &["sh", "-c", "read l; echo bye; exit 0"],
+        dir.path(),
+    )
+    .await;
+    let answer: Answer = serde_json::from_value(
+        c.call(ask_call("Once", "go", 2_000, Some(10_000)))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(answer.exited, "{answer:?}");
+}
+
+#[tokio::test]
+async fn a_terminal_cannot_ask_itself() {
+    let (dir, mut c) = start_daemon().await;
+    let me = spawn_info(&mut c, "Me", &["sleep", "30"], dir.path()).await;
+    let refused = c
+        .call_as(Some(&me.id), ask_call("Me", "hi", 300, Some(1_000)))
+        .await
+        .unwrap_err();
+    assert!(refused.contains("cannot ask itself"), "{refused}");
 }

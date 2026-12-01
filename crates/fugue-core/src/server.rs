@@ -5,14 +5,18 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
+use std::time::Duration;
+
 use fugue_protocol::{
-    Attached, Call, ErrorBody, ErrorCode, Event, EventKind, Outcome, Request, Response, Target,
+    AskParams, Attached, Call, ErrorBody, ErrorCode, Event, EventKind, Outcome, Request, Response,
+    Target,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
+use crate::ask::{AskOptions, DEFAULT_QUIET, ask_terminal};
 use crate::daemon::Daemon;
 use crate::terminal::{TermEvent, Terminal};
 
@@ -106,7 +110,22 @@ async fn read_requests(
         let response = match serde_json::from_str::<Request>(&line) {
             Ok(Request {
                 id,
+                caller,
+                call: Call::Ask(params),
+            }) => {
+                tokio::spawn(answer_ask(
+                    Arc::clone(daemon),
+                    outbox.clone(),
+                    id,
+                    caller,
+                    params,
+                ));
+                continue;
+            }
+            Ok(Request {
+                id,
                 call: Call::Attach(Target { target }),
+                ..
             }) => match daemon.attach(&target) {
                 Ok((term, snapshot, events)) => {
                     let terminal_id = term.id.clone();
@@ -127,6 +146,7 @@ async fn read_requests(
             Ok(Request {
                 id,
                 call: Call::Detach(Target { target }),
+                ..
             }) => {
                 let key = daemon
                     .find_terminal(&target)
@@ -137,16 +157,17 @@ async fn read_requests(
                 }
                 respond(id, Ok(serde_json::Value::Null))
             }
-            Ok(Request { id, call }) => {
+            Ok(Request { id, caller, call }) => {
                 let daemon = Arc::clone(daemon);
-                let outcome = tokio::task::spawn_blocking(move || daemon.handle(call))
-                    .await
-                    .unwrap_or_else(|e| {
-                        Err(ErrorBody {
-                            code: ErrorCode::Internal,
-                            message: format!("handler panicked: {e}"),
-                        })
-                    });
+                let outcome =
+                    tokio::task::spawn_blocking(move || daemon.handle(caller.as_deref(), call))
+                        .await
+                        .unwrap_or_else(|e| {
+                            Err(ErrorBody {
+                                code: ErrorCode::Internal,
+                                message: format!("handler panicked: {e}"),
+                            })
+                        });
                 respond(id, outcome)
             }
             Err(e) => respond(
@@ -159,6 +180,36 @@ async fn read_requests(
         };
         send_line(outbox, &response).await?;
     }
+}
+
+async fn answer_ask(
+    daemon: Arc<Daemon>,
+    outbox: mpsc::Sender<Vec<u8>>,
+    id: u64,
+    caller: Option<String>,
+    params: AskParams,
+) {
+    let outcome = match daemon.reach_for(caller.as_deref(), &params.target) {
+        Ok(term) if caller.as_deref() == Some(term.id.as_str()) => Err(ErrorBody {
+            code: ErrorCode::BadRequest,
+            message: "a terminal cannot ask itself; it would wait on its own answer".into(),
+        }),
+        Ok(term) => {
+            let options = AskOptions {
+                quiet: params.quiet_ms.map_or(DEFAULT_QUIET, Duration::from_millis),
+                timeout: params.timeout_ms.map(Duration::from_millis),
+            };
+            ask_terminal(term, &params.prompt, options)
+                .await
+                .map(|answer| to_json(&answer))
+                .map_err(|e| ErrorBody {
+                    code: ErrorCode::Io,
+                    message: format!("{e:#}"),
+                })
+        }
+        Err(e) => Err(e),
+    };
+    let _ = send_line(&outbox, &respond(id, outcome)).await;
 }
 
 async fn forward_events(

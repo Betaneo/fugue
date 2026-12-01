@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
 
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
     CREATE TABLE terminals (
         id          TEXT PRIMARY KEY,
         name        TEXT NOT NULL,
@@ -12,7 +13,17 @@ const MIGRATIONS: &[&str] = &[r#"
         created_at  INTEGER NOT NULL,
         removed_at  INTEGER
     );
-"#];
+"#,
+    r#"
+    ALTER TABLE terminals ADD COLUMN is_conductor INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE connections (
+        a           TEXT NOT NULL,
+        b           TEXT NOT NULL,
+        created_at  INTEGER NOT NULL,
+        PRIMARY KEY (a, b)
+    );
+"#,
+];
 
 pub struct Store {
     conn: Connection,
@@ -88,6 +99,48 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_conductor(&self, id: &str, enabled: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE terminals SET is_conductor = ?2 WHERE id = ?1",
+            params![id, enabled],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_connection(&self, a: &str, b: &str) -> Result<()> {
+        let (a, b) = order_pair(a, b);
+        self.conn.execute(
+            "INSERT OR IGNORE INTO connections (a, b, created_at) VALUES (?1, ?2, unixepoch())",
+            params![a, b],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_connection(&self, a: &str, b: &str) -> Result<()> {
+        let (a, b) = order_pair(a, b);
+        self.conn.execute(
+            "DELETE FROM connections WHERE a = ?1 AND b = ?2",
+            params![a, b],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_connections_of(&self, id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM connections WHERE a = ?1 OR b = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    pub fn connections(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT a, b FROM connections ORDER BY created_at, rowid")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn live_terminals(&self) -> Result<Vec<TerminalRecord>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, name, command, cwd FROM terminals \
@@ -112,6 +165,10 @@ impl Store {
         })
         .collect()
     }
+}
+
+pub fn order_pair<'a>(a: &'a str, b: &'a str) -> (&'a str, &'a str) {
+    if a <= b { (a, b) } else { (b, a) }
 }
 
 #[cfg(test)]
@@ -156,5 +213,36 @@ mod tests {
         conn.pragma_update(None, "user_version", 999).unwrap();
         drop(conn);
         assert!(Store::open(&path).is_err());
+    }
+
+    #[test]
+    fn connections_are_undirected_and_unique() {
+        let s = Store::in_memory().unwrap();
+        s.insert_connection("b", "a").unwrap();
+        s.insert_connection("a", "b").unwrap();
+        s.insert_connection("a", "c").unwrap();
+        assert_eq!(
+            s.connections().unwrap(),
+            vec![("a".into(), "b".into()), ("a".into(), "c".into())]
+        );
+        s.delete_connection("b", "a").unwrap();
+        s.delete_connections_of("c").unwrap();
+        assert!(s.connections().unwrap().is_empty());
+    }
+
+    #[test]
+    fn conductor_flag_is_stored() {
+        let s = Store::in_memory().unwrap();
+        s.insert_terminal(&make_record("a")).unwrap();
+        s.set_conductor("a", true).unwrap();
+        let flag: bool = s
+            .conn
+            .query_row(
+                "SELECT is_conductor FROM terminals WHERE id = 'a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(flag);
     }
 }

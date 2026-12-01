@@ -1,0 +1,198 @@
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use fugue_protocol::Answer;
+
+use crate::terminal::Terminal;
+
+pub const DEFAULT_QUIET: Duration = Duration::from_millis(3_000);
+const ECHO_WAIT: Duration = Duration::from_millis(300);
+const ENTER_CONFIRM: Duration = Duration::from_millis(500);
+const ENTER_RETRIES: usize = 2;
+const POLL: Duration = Duration::from_millis(50);
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+const ENTER: &[u8] = b"\r";
+const PROMPT_ANCHOR_CHARS: usize = 40;
+
+pub struct AskOptions {
+    pub quiet: Duration,
+    pub timeout: Option<Duration>,
+}
+
+pub async fn ask_terminal(
+    term: Arc<Terminal>,
+    prompt: &str,
+    options: AskOptions,
+) -> Result<Answer> {
+    let _turn = term.ask_lock().lock().await;
+    let started = Instant::now();
+
+    let before = term.activity();
+    term.write(&wrap_prompt(prompt, before.wants_bracketed_paste))?;
+    wait_for_output_after(&term, before.output_seq, ECHO_WAIT).await;
+
+    let submitted = submit(&term).await?;
+    let (timed_out, exited) = wait_until_quiet(&term, submitted, &options).await;
+
+    let screen = term.screen(None).text;
+    Ok(Answer {
+        name: term.name.clone(),
+        answer: extract_answer(&screen, prompt),
+        screen,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        timed_out,
+        exited,
+    })
+}
+
+fn wrap_prompt(prompt: &str, bracketed: bool) -> Vec<u8> {
+    if !bracketed {
+        return prompt.as_bytes().to_vec();
+    }
+    [PASTE_START, prompt.as_bytes(), PASTE_END].concat()
+}
+
+async fn submit(term: &Terminal) -> Result<Instant> {
+    let mut sent_at = Instant::now();
+    let mut seq = term.activity().output_seq;
+    term.write(ENTER)?;
+    for _ in 0..ENTER_RETRIES {
+        if wait_for_output_after(term, seq, ENTER_CONFIRM).await {
+            break;
+        }
+        seq = term.activity().output_seq;
+        sent_at = Instant::now();
+        term.write(ENTER)?;
+    }
+    Ok(sent_at)
+}
+
+async fn wait_for_output_after(term: &Terminal, seq: u64, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        let activity = term.activity();
+        if activity.output_seq != seq || !activity.is_running {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+async fn wait_until_quiet(
+    term: &Terminal,
+    submitted: Instant,
+    options: &AskOptions,
+) -> (bool, bool) {
+    loop {
+        let activity = term.activity();
+        if !activity.is_running {
+            return (false, true);
+        }
+        let quiet_since = activity.last_output.max(submitted);
+        if quiet_since.elapsed() >= options.quiet {
+            return (false, false);
+        }
+        if options.timeout.is_some_and(|t| submitted.elapsed() >= t) {
+            return (true, false);
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+pub fn extract_answer(screen: &str, prompt: &str) -> String {
+    let lines: Vec<&str> = screen.lines().collect();
+    let anchor: String = prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .chars()
+        .take(PROMPT_ANCHOR_CHARS)
+        .collect();
+
+    let start = if anchor.is_empty() {
+        0
+    } else {
+        lines
+            .iter()
+            .rposition(|line| line.contains(&anchor))
+            .map_or(0, |i| i + 1 + prompt.lines().count().saturating_sub(1))
+    };
+
+    let body: Vec<&str> = lines
+        .get(start.min(lines.len())..)
+        .unwrap_or_default()
+        .iter()
+        .map(|line| line.trim_end())
+        .filter(|line| !is_decoration(line))
+        .collect();
+    let end = body
+        .iter()
+        .rposition(|l| !l.is_empty())
+        .map_or(0, |i| i + 1);
+    let first = body[..end]
+        .iter()
+        .position(|l| !l.is_empty())
+        .unwrap_or(end);
+    body[first..end].join("\n")
+}
+
+fn is_decoration(line: &str) -> bool {
+    let trimmed = line.trim();
+    !trimmed.is_empty()
+        && trimmed
+            .chars()
+            .all(|c| matches!(c, '─'..='╿' | '▀'..='▟' | '-' | '='))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answer_is_what_follows_the_echoed_prompt() {
+        let screen = "/tmp ❯ ls\nold\n/tmp ❯ echo hi\nhi\n\n/tmp ❯";
+        assert_eq!(extract_answer(screen, "echo hi"), "hi\n\n/tmp ❯");
+    }
+
+    #[test]
+    fn the_last_echo_wins() {
+        let screen = "❯ status\nbusy\n❯ status\nidle";
+        assert_eq!(extract_answer(screen, "status"), "idle");
+    }
+
+    #[test]
+    fn multi_line_prompts_skip_their_own_lines() {
+        let screen = "❯ line one\n  line two\nanswer";
+        assert_eq!(extract_answer(screen, "line one\nline two"), "answer");
+    }
+
+    #[test]
+    fn box_drawing_rules_are_dropped() {
+        let screen = "❯ who are you?\n● FUGUE\n────────────\n❯ \n────────────";
+        assert_eq!(extract_answer(screen, "who are you?"), "● FUGUE\n❯");
+    }
+
+    #[test]
+    fn missing_echo_falls_back_to_the_whole_screen() {
+        assert_eq!(extract_answer("\n a\n b\n", "not there"), " a\n b");
+    }
+
+    #[test]
+    fn long_prompts_match_on_their_start() {
+        let prompt = "x".repeat(200);
+        let screen = format!("❯ {}…\nok", "x".repeat(60));
+        assert_eq!(extract_answer(&screen, &prompt), "ok");
+    }
+
+    #[test]
+    fn bracketed_paste_wraps_the_prompt() {
+        assert_eq!(wrap_prompt("hi", false), b"hi");
+        assert_eq!(wrap_prompt("hi", true), b"\x1b[200~hi\x1b[201~");
+    }
+}

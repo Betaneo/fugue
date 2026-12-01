@@ -1,8 +1,10 @@
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use fugue_protocol::{Screen, TermSize, TerminalInfo, TerminalStatus};
@@ -31,6 +33,14 @@ pub enum TermEvent {
     Exited(Option<u32>),
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct Activity {
+    pub output_seq: u64,
+    pub last_output: Instant,
+    pub is_running: bool,
+    pub wants_bracketed_paste: bool,
+}
+
 pub struct Snapshot {
     pub info: TerminalInfo,
     pub size: TermSize,
@@ -40,6 +50,8 @@ pub struct Snapshot {
 struct State {
     parser: vt100::Parser,
     status: TerminalStatus,
+    output_seq: u64,
+    last_output: Instant,
 }
 
 pub struct Terminal {
@@ -47,6 +59,8 @@ pub struct Terminal {
     pub name: String,
     pub command: Vec<String>,
     pub cwd: PathBuf,
+    is_conductor: AtomicBool,
+    ask_lock: tokio::sync::Mutex<()>,
     state: Mutex<State>,
     events: broadcast::Sender<TermEvent>,
     writer: Mutex<Box<dyn Write + Send>>,
@@ -98,6 +112,8 @@ impl Terminal {
             name: spec.name,
             command: spec.command,
             cwd: spec.cwd,
+            is_conductor: AtomicBool::new(false),
+            ask_lock: tokio::sync::Mutex::new(()),
             state: Mutex::new(State {
                 parser: vt100::Parser::new(
                     to_nonzero(spec.size.rows),
@@ -105,6 +121,8 @@ impl Terminal {
                     SCROLLBACK,
                 ),
                 status: TerminalStatus::Running,
+                output_seq: 0,
+                last_output: Instant::now(),
             }),
             events: broadcast::channel(EVENT_BUFFER).0,
             writer: Mutex::new(writer),
@@ -143,6 +161,8 @@ impl Terminal {
     fn apply_output(&self, bytes: &[u8]) {
         let mut state = self.state.lock().unwrap();
         state.parser.process(bytes);
+        state.output_seq += 1;
+        state.last_output = Instant::now();
         let _ = self.events.send(TermEvent::Output(bytes.into()));
     }
 
@@ -176,6 +196,29 @@ impl Terminal {
             command: self.command.clone(),
             cwd: self.cwd.clone(),
             status: status.clone(),
+            is_conductor: self.is_conductor(),
+        }
+    }
+
+    pub fn is_conductor(&self) -> bool {
+        self.is_conductor.load(Ordering::Relaxed)
+    }
+
+    pub fn set_conductor(&self, enabled: bool) {
+        self.is_conductor.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn ask_lock(&self) -> &tokio::sync::Mutex<()> {
+        &self.ask_lock
+    }
+
+    pub fn activity(&self) -> Activity {
+        let state = self.state.lock().unwrap();
+        Activity {
+            output_seq: state.output_seq,
+            last_output: state.last_output,
+            is_running: matches!(state.status, TerminalStatus::Running),
+            wants_bracketed_paste: state.parser.screen().bracketed_paste(),
         }
     }
 
