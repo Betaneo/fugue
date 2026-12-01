@@ -23,8 +23,7 @@
 
 html,
 body,
-#root,
-.app {
+#root {
   margin: 0;
   height: 100%;
   overflow: hidden;
@@ -32,6 +31,19 @@ body,
   color: var(--text);
   font-family: var(--font-ui);
   font-size: 13px;
+}
+
+.app {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
 }
 
 button,
@@ -144,6 +156,7 @@ input {
 
 .resize-handle {
   position: absolute;
+  z-index: 10;
   right: 0;
   bottom: 0;
   width: 16px;
@@ -171,9 +184,12 @@ input {
 
 .toolbar {
   position: absolute;
+  z-index: 2;
   top: 12px;
   left: 12px;
+  max-width: calc(100% - 24px);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   padding: 6px;
@@ -221,12 +237,16 @@ input {
   border-color: var(--accent);
 }
 
+.custom {
+  margin: 0;
+}
+
 .custom input {
-  width: 180px;
+  width: clamp(120px, 18vw, 200px);
 }
 
 .cwd {
-  width: 200px;
+  width: clamp(120px, 18vw, 220px);
 }
 
 .empty {
@@ -254,10 +274,9 @@ code {
 }
 
 .statusbar {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
+  flex-shrink: 0;
+  min-width: 0;
+  white-space: nowrap;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -274,6 +293,18 @@ code {
 
 .spacer {
   flex: 1;
+}
+
+.statusbar > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 720px) {
+  .socket {
+    display: none;
+  }
 }
 
 .muted {

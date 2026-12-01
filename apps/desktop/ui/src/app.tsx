@@ -32,8 +32,9 @@ export function App() {
   const [cwd, setCwd] = createSignal(localStorage.getItem(CWD_KEY) ?? "");
 
   const changeViewport = (next: ReturnType<typeof viewport>) => {
-    setViewport(next);
-    saveViewport(next);
+    const snapped = { x: Math.round(next.x), y: Math.round(next.y), zoom: next.zoom };
+    setViewport(snapped);
+    saveViewport(snapped);
   };
 
   const changeFrame = (id: string, frame: Frame) => {
@@ -116,70 +117,75 @@ export function App() {
 
   return (
     <div class="app">
-      <Canvas viewport={viewport()} onViewportChange={changeViewport}>
-        <For each={order()}>
-          {(id) => (
-            <Show when={terminals[id] && frames[id]}>
-              <TerminalNode
-                info={terminals[id]}
-                frame={frames[id]}
-                zoom={viewport().zoom}
-                layer={stack().indexOf(id) + 1}
-                onFrameChange={(frame) => changeFrame(id, frame)}
-                onClose={() => close(id)}
-                onFocus={() => bringToFront(id)}
-              />
-            </Show>
-          )}
-        </For>
-      </Canvas>
+      <main class="stage">
+        <Canvas viewport={viewport()} onViewportChange={changeViewport}>
+          <For each={order()}>
+            {(id) => (
+              <Show when={terminals[id] && frames[id]}>
+                <TerminalNode
+                  info={terminals[id]}
+                  frame={frames[id]}
+                  zoom={viewport().zoom}
+                  layer={stack().indexOf(id) + 1}
+                  onFrameChange={(frame) => changeFrame(id, frame)}
+                  onClose={() => close(id)}
+                  onFocus={() => bringToFront(id)}
+                />
+              </Show>
+            )}
+          </For>
+        </Canvas>
 
-      <div class="toolbar">
-        <span class="brand">fugue</span>
-        <For each={PRESETS}>
-          {(preset) => (
-            <button class="chip" onClick={() => spawn(preset.command)}>
-              + {preset.label}
-            </button>
-          )}
-        </For>
-        <form
-          class="custom"
-          onSubmit={(e) => {
-            e.preventDefault();
-            const command = splitCommand(custom());
-            if (command.length) spawn(command).then(() => setCustom(""));
-          }}
-        >
+        <div class="toolbar">
+          <span class="brand">fugue</span>
+          <For each={PRESETS}>
+            {(preset) => (
+              <button class="chip" onClick={() => spawn(preset.command)}>
+                + {preset.label}
+              </button>
+            )}
+          </For>
+          <form
+            class="custom"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const command = splitCommand(custom());
+              if (command.length) spawn(command).then(() => setCustom(""));
+            }}
+          >
+            <input
+              placeholder="command…"
+              value={custom()}
+              onInput={(e) => setCustom(e.currentTarget.value)}
+              spellcheck={false}
+            />
+          </form>
           <input
-            placeholder="command…"
-            value={custom()}
-            onInput={(e) => setCustom(e.currentTarget.value)}
+            class="cwd"
+            placeholder="folder (default: ~)"
+            title="working directory for new terminals"
+            value={cwd()}
+            onInput={(e) => setCwd(e.currentTarget.value)}
             spellcheck={false}
           />
-        </form>
-        <input
-          class="cwd"
-          placeholder="folder (default: ~)"
-          title="working directory for new terminals"
-          value={cwd()}
-          onInput={(e) => setCwd(e.currentTarget.value)}
-          spellcheck={false}
-        />
-      </div>
-
-      <Show when={order().length === 0 && !problem()}>
-        <div class="empty">
-          <p>an empty score.</p>
-          <p class="hint">add a voice from the toolbar, or run <code>fugue spawn Name -- cmd</code> in any terminal.</p>
         </div>
-      </Show>
+
+        <Show when={order().length === 0 && !problem()}>
+          <div class="empty">
+            <p>an empty score.</p>
+            <p class="hint">
+              add a voice from the toolbar, or run <code>fugue spawn Name -- cmd</code> in any terminal.
+            </p>
+          </div>
+        </Show>
+      </main>
 
       <footer class="statusbar">
         <Show when={hello()} fallback={<span class="muted">connecting to fugued…</span>}>
           {(h) => (
             <span>
-              fugued {h().daemon_version} · protocol v{h().protocol_version} · <span class="muted">{socket()}</span>
+              fugued {h().daemon_version} · protocol v{h().protocol_version}
+              <span class="muted socket"> · {socket()}</span>
             </span>
           )}
         </Show>

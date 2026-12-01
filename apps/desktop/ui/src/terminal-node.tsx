@@ -1,7 +1,6 @@
 import { createSignal, onCleanup, onMount } from "solid-js";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
-import { WebglAddon } from "@xterm/addon-webgl";
 import "@xterm/xterm/css/xterm.css";
 import { TerminalEvent, TerminalInfo, daemon, decodeBase64 } from "./daemon";
 import { Frame, MIN_FRAME_SIZE } from "./layout";
@@ -80,13 +79,6 @@ export function TerminalNode(props: TerminalNodeProps) {
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(body);
-    try {
-      const webgl = new WebglAddon();
-      webgl.onContextLoss(() => webgl.dispose());
-      term.loadAddon(webgl);
-    } catch (e) {
-      console.warn("webgl unavailable, falling back to the dom renderer", e);
-    }
 
     const id = props.info.id;
     let ready = false;

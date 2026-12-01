@@ -77,7 +77,10 @@ export function Canvas(props: CanvasProps) {
       <div
         class="world"
         style={{
-          transform: `translate(${props.viewport.x}px, ${props.viewport.y}px) scale(${props.viewport.zoom})`,
+          transform:
+            props.viewport.zoom === 1
+              ? `translate(${props.viewport.x}px, ${props.viewport.y}px)`
+              : `translate(${props.viewport.x}px, ${props.viewport.y}px) scale(${props.viewport.zoom})`,
         }}
       >
         {props.children}
