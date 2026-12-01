@@ -4,7 +4,7 @@ An open, lightweight workspace for orchestrating AI coding agents on a spatial
 canvas. Put Claude Code, Codex, Gemini, OpenCode or a plain shell side by side,
 wire them together, and let them hand work to each other.
 
-> Status: early skeleton. The daemon and CLI work; the desktop app is next.
+> Status: early. The daemon, CLI and a first desktop canvas work.
 
 ## Why
 
@@ -24,7 +24,7 @@ fugued  (crates/fugue-core)        the daemon
 
 fugue   (crates/fugue-cli)         the client agents run inside terminals
 fugue-protocol                      wire types shared by everything above
-apps/desktop (planned)              Tauri 2 canvas UI
+apps/desktop                        Tauri 2 + SolidJS + xterm.js canvas
 ```
 
 Every terminal the daemon starts gets `FUGUE_SOCKET`, `FUGUE_TERMINAL_ID`,
@@ -43,6 +43,24 @@ target/debug/fugue send Bach --raw '\x03'   # raw bytes: Ctrl-C
 target/debug/fugue list
 target/debug/fugue kill Bach
 ```
+
+## Desktop app
+
+Needs the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/)
+for your OS.
+
+```sh
+cargo build -p fugue-core          # the app starts fugued if it isn't running
+cd apps/desktop && npm install
+npx tauri dev
+```
+
+Terminals live in the daemon, not the window: close the app and reopen it and
+they are still there. Terminals an agent starts with `fugue spawn` show up on
+the canvas on their own.
+
+Canvas: drag the background to pan, scroll to pan, ctrl+scroll to zoom, drag a
+terminal by its header, resize it from the corner.
 
 ## Development
 
