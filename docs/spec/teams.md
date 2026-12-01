@@ -1,6 +1,6 @@
 # Teams: conductor, recruit, connections, ensembles
 
-Status: draft
+Status: partly implemented (conductor, recruit, connect, dismiss; ensembles pending)
 
 ## What it's for
 

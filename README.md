@@ -36,13 +36,20 @@ discover and talk to its neighbours.
 ```sh
 cargo build
 target/debug/fugued &                       # start the daemon
-target/debug/fugue spawn Bach -- bash       # open a terminal
-target/debug/fugue send Bach 'echo hi'      # type into it (+ Enter)
-target/debug/fugue check Bach               # read its screen
-target/debug/fugue send Bach --raw '\x03'   # raw bytes: Ctrl-C
+target/debug/fugue spawn Lead -- bash       # open a terminal
+target/debug/fugue conductor Lead on        # people promote conductors
+target/debug/fugue send Lead 'fugue recruit Helper -- bash'
+target/debug/fugue send Lead 'fugue ask Helper "echo hi"'
+target/debug/fugue check Lead               # read its screen
 target/debug/fugue list
-target/debug/fugue kill Bach
 ```
+
+Inside a Fugue terminal, `fugue` knows who is calling: `list` shows what you
+can reach, `ask` types a prompt into a connected terminal and waits until it
+has been quiet for a moment, then prints only the answer. A conductor can
+`recruit`, `connect`, `disconnect` and `dismiss`. See
+[`docs/spec/agent-messaging.md`](docs/spec/agent-messaging.md) and
+[`docs/spec/teams.md`](docs/spec/teams.md).
 
 ## Desktop app
 

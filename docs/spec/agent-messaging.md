@@ -1,6 +1,6 @@
 # Agent messaging: ask, check, send
 
-Status: draft
+Status: partly implemented (ask, check, send, batch, timeout; hooks pending)
 
 ## What it's for
 

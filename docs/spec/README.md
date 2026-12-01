@@ -33,8 +33,8 @@ Where we deliberately do the same, differently, or better — and why.
 
 | spec | status |
 |---|---|
-| [agent messaging: ask, check, send](agent-messaging.md) | draft |
-| [teams: conductor, recruit, connections, ensembles](teams.md) | draft |
+| [agent messaging: ask, check, send](agent-messaging.md) | partly implemented |
+| [teams: conductor, recruit, connections, ensembles](teams.md) | partly implemented |
 | [roles](roles.md) | draft |
 | [notes and stacks](notes.md) | draft |
 | [routines](routines.md) | draft |
