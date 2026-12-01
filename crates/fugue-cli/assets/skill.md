@@ -33,6 +33,19 @@ Rules:
 - Never ask yourself, and never edit files another agent is changing.
 - Keep prompts self-contained: the other agent does not see your conversation.
 
+## Shared notes and stacks
+
+Notes are shared markdown cards on the canvas (briefs, checklists, handoffs). You can reach notes connected to you, notes chained to those, and every note in a connected stack.
+
+- `fugue note list` — list notes and stacks you can reach.
+- `fugue note create [CONTENT] [--name NAME] [--stack STACK] [--color C]` — create a note connected to you. Without `--name`, its first line names it as a slug.
+- `fugue note read NAME [OFFSET] [LIMIT]` — read numbered lines.
+- `fugue note write NAME CONTENT` — replace everything (refused if locked).
+- `fugue note edit NAME OLD NEW [--all]` — replace text that matches once (or every match with `--all`).
+- `fugue note import FILE [--copy]` — link a `.md`/`.txt` file (editing edits the file) or copy it in.
+- `fugue note stack NAME [STACK]` / `fugue note unstack NAME` — group notes into a stack or free one.
+- `fugue note delete NAME` / `fugue note delete --stack STACK` — remove notes (only when the person asks).
+
 ## Leading a team (conductor only)
 
 `fugue list` says `conductor` next to your name when a person has promoted

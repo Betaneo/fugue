@@ -10,9 +10,11 @@ use std::thread;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use fugue_protocol::{
-    Answer, AskParams, Call, CheckParams, ConductorParams, Hello, Link, Outcome, Peers, Request,
-    Response, RoleAssignParams, RoleDeleteParams, RoleEditParams, RoleInfo, RoleName, RoleParams,
-    Screen, SendParams, SpawnParams, Target, TerminalInfo, TerminalStatus, decode_escapes,
+    Answer, AskParams, Call, CheckParams, ConductorParams, Hello, Link, NoteCreateParams,
+    NoteDeleteParams, NoteEditParams, NoteImportParams, NoteInfo, NoteName, NoteReadParams,
+    NoteStackParams, NoteStyleParams, NoteText, NoteWriteParams, Outcome, Peers, Request, Response,
+    RoleAssignParams, RoleDeleteParams, RoleEditParams, RoleInfo, RoleName, RoleParams, Screen,
+    SendParams, SpawnParams, StackInfo, Target, TerminalInfo, TerminalStatus, decode_escapes,
 };
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -113,9 +115,9 @@ enum Cmd {
         #[arg(last = true)]
         command: Vec<String>,
     },
-    #[command(about = "(conductor) connect two terminals")]
+    #[command(about = "(conductor) connect two terminals, notes or stacks")]
     Connect { a: String, b: String },
-    #[command(about = "(conductor) remove the connection between two terminals")]
+    #[command(about = "(conductor) remove the connection between two nodes")]
     Disconnect { a: String, b: String },
     #[command(about = "(conductor) stop a teammate and remove it")]
     Dismiss { target: String },
@@ -126,6 +128,8 @@ enum Cmd {
         about = "reusable job descriptions given to agents when they start"
     )]
     Role(RoleCmd),
+    #[command(subcommand, about = "shared markdown notes and stacks on the canvas")]
+    Note(NoteCmd),
     #[command(subcommand, about = "teach agent clis how to use fugue")]
     Skills(SkillsCmd),
     #[command(about = "promote or demote a conductor (people only, not agents)")]
@@ -160,6 +164,91 @@ enum SkillsCmd {
     Uninstall {
         #[arg(long = "agent", value_enum, help = "only these agents [default: all]")]
         agents: Vec<skills::Agent>,
+    },
+}
+
+#[derive(Subcommand)]
+enum NoteCmd {
+    #[command(about = "list notes and stacks you can reach")]
+    List,
+    #[command(about = "create a note (connected to you when run inside fugue)")]
+    Create {
+        #[arg(default_value = "", help = "initial markdown content")]
+        content: String,
+        #[arg(long, help = "fixed name (without it, the first line names the note)")]
+        name: Option<String>,
+        #[arg(long, help = "file the note into this stack (created if missing)")]
+        stack: Option<String>,
+        #[arg(long, help = "yellow, green, blue, pink, purple or gray")]
+        color: Option<String>,
+    },
+    #[command(about = "import a .md or .txt file as a linked (or copied) note")]
+    Import {
+        file: PathBuf,
+        #[arg(long, help = "copy the file into fugue instead of linking it")]
+        copy: bool,
+        #[arg(long, help = "fixed name for the note")]
+        name: Option<String>,
+        #[arg(long, help = "file the note into this stack (created if missing)")]
+        stack: Option<String>,
+        #[arg(long, help = "yellow, green, blue, pink, purple or gray")]
+        color: Option<String>,
+    },
+    #[command(about = "read a note with 1-based line numbers")]
+    Read {
+        name: String,
+        #[arg(help = "1-based starting line")]
+        offset: Option<usize>,
+        #[arg(help = "maximum number of lines to show")]
+        limit: Option<usize>,
+    },
+    #[command(about = "replace a note's entire content")]
+    Write { name: String, content: String },
+    #[command(about = "replace text that appears once in a note (or every match with --all)")]
+    Edit {
+        name: String,
+        old: String,
+        new: String,
+        #[arg(
+            long,
+            help = "replace every occurrence instead of refusing ambiguous matches"
+        )]
+        all: bool,
+    },
+    #[command(about = "rename, recolour, lock or unlock a note")]
+    Style {
+        name: String,
+        #[arg(long, help = "give the note a new fixed name")]
+        rename: Option<String>,
+        #[arg(long, help = "yellow, green, blue, pink, purple or gray")]
+        color: Option<String>,
+        #[arg(long, conflicts_with = "unlock", help = "prevent writes (people only)")]
+        lock: bool,
+        #[arg(
+            long,
+            conflicts_with = "lock",
+            help = "allow writes again (people only)"
+        )]
+        unlock: bool,
+    },
+    #[command(about = "file a note into a stack (created if missing)")]
+    Stack {
+        name: String,
+        #[arg(help = "stack name [default: the note's own name]")]
+        stack: Option<String>,
+    },
+    #[command(about = "remove a note from its stack")]
+    Unstack { name: String },
+    #[command(about = "delete a note or an entire stack")]
+    Delete {
+        #[arg(required_unless_present = "stack", conflicts_with = "stack")]
+        name: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "name",
+            help = "delete every note in this stack"
+        )]
+        stack: Option<String>,
     },
 }
 
@@ -387,15 +476,18 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
             println!("you: {}", describe(&peers.you));
-            if peers.reachable.is_empty() {
+            if peers.reachable.is_empty() && peers.notes.is_empty() && peers.stacks.is_empty() {
                 println!(
                     "\nno connections yet; a conductor or a person can connect you to others."
                 );
             } else {
-                println!("\nreachable:");
-                for t in &peers.reachable {
-                    println!("{}", describe(t));
+                if !peers.reachable.is_empty() {
+                    println!("\nreachable:");
+                    for t in &peers.reachable {
+                        println!("{}", describe(t));
+                    }
                 }
+                print_notes_and_stacks(&peers.notes, &peers.stacks);
             }
         }
         Cmd::List => {
@@ -511,6 +603,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let () = client.call(Call::Kill(Target { target }))?;
         }
         Cmd::Role(cmd) => return run_role(&mut client, cmd, cli.json),
+        Cmd::Note(cmd) => return run_note(&mut client, cmd, cli.json),
         Cmd::Skills(_) => unreachable!("skills run before connecting to the daemon"),
         Cmd::Conductor { target, state } => {
             let info: TerminalInfo = client.call(Call::SetConductor(ConductorParams {
@@ -631,6 +724,183 @@ fn run_role(client: &mut Client, cmd: RoleCmd, json: bool) -> Result<ExitCode> {
             print_json(&role)?;
         } else {
             print_role(&role);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn describe_note(note: &NoteInfo) -> String {
+    let mut tags = vec![note.color.as_str()];
+    if note.locked {
+        tags.push("locked");
+    }
+    let linked = note
+        .linked_file
+        .as_ref()
+        .map(|p| format!(" · linked {}", p.display()))
+        .unwrap_or_default();
+    let by = note
+        .updated_by
+        .as_deref()
+        .map(|who| format!(" · edited by {who}"))
+        .unwrap_or_default();
+    format!("{} ({}){linked}{by}", note.name, tags.join(", "))
+}
+
+fn print_notes_and_stacks(notes: &[NoteInfo], stacks: &[StackInfo]) {
+    let loose: Vec<&NoteInfo> = notes.iter().filter(|n| n.stack_id.is_none()).collect();
+    if !loose.is_empty() {
+        println!("\nnotes:");
+        for note in loose {
+            println!("  {}", describe_note(note));
+        }
+    }
+    if !stacks.is_empty() {
+        println!("\nstacks:");
+        for stack in stacks {
+            let members: Vec<&NoteInfo> = notes
+                .iter()
+                .filter(|n| n.stack_id.as_deref() == Some(stack.id.as_str()))
+                .collect();
+            println!("  {} ({})", stack.name, members.len());
+            for note in members {
+                println!("    {}", describe_note(note));
+            }
+        }
+    }
+}
+
+fn run_note(client: &mut Client, cmd: NoteCmd, json: bool) -> Result<ExitCode> {
+    let changed: Option<NoteInfo> = match cmd {
+        NoteCmd::List => {
+            let notes: Vec<NoteInfo> = client.call(Call::Notes)?;
+            let stacks: Vec<StackInfo> = client.call(Call::Stacks)?;
+            if json {
+                print_json(&json!({ "notes": notes, "stacks": stacks }))?;
+            } else if notes.is_empty() && stacks.is_empty() {
+                println!("(no notes) — add one with `fugue note create \"# Title\"`");
+            } else {
+                let loose: Vec<&NoteInfo> = notes.iter().filter(|n| n.stack_id.is_none()).collect();
+                for note in loose {
+                    println!("{}", describe_note(note));
+                }
+                for stack in &stacks {
+                    let members: Vec<&NoteInfo> = notes
+                        .iter()
+                        .filter(|n| n.stack_id.as_deref() == Some(stack.id.as_str()))
+                        .collect();
+                    println!("stack {} ({})", stack.name, members.len());
+                    for note in members {
+                        println!("  {}", describe_note(note));
+                    }
+                }
+            }
+            None
+        }
+        NoteCmd::Create {
+            content,
+            name,
+            stack,
+            color,
+        } => Some(client.call(Call::NoteCreate(NoteCreateParams {
+            content,
+            name,
+            color,
+            stack,
+        }))?),
+        NoteCmd::Import {
+            file,
+            copy,
+            name,
+            stack,
+            color,
+        } => {
+            let path = std::path::absolute(file)?;
+            Some(client.call(Call::NoteImport(NoteImportParams {
+                path,
+                copy,
+                name,
+                color,
+                stack,
+            }))?)
+        }
+        NoteCmd::Read {
+            name,
+            offset,
+            limit,
+        } => {
+            let text: NoteText = client.call(Call::NoteRead(NoteReadParams {
+                name,
+                offset,
+                limit,
+            }))?;
+            if json {
+                print_json(&text)?;
+            } else {
+                println!("{}", text.numbered);
+            }
+            None
+        }
+        NoteCmd::Write { name, content } => {
+            Some(client.call(Call::NoteWrite(NoteWriteParams { name, content }))?)
+        }
+        NoteCmd::Edit {
+            name,
+            old,
+            new,
+            all,
+        } => Some(client.call(Call::NoteEdit(NoteEditParams {
+            name,
+            old,
+            new,
+            all,
+        }))?),
+        NoteCmd::Style {
+            name,
+            rename,
+            color,
+            lock,
+            unlock,
+        } => {
+            let locked = if lock {
+                Some(true)
+            } else if unlock {
+                Some(false)
+            } else {
+                None
+            };
+            if rename.is_none() && color.is_none() && locked.is_none() {
+                bail!("pass at least one of --rename, --color, --lock or --unlock");
+            }
+            Some(client.call(Call::NoteStyle(NoteStyleParams {
+                name,
+                rename,
+                color,
+                locked,
+            }))?)
+        }
+        NoteCmd::Stack { name, stack } => {
+            Some(client.call(Call::NoteStack(NoteStackParams { name, stack }))?)
+        }
+        NoteCmd::Unstack { name } => Some(client.call(Call::NoteUnstack(NoteName { name }))?),
+        NoteCmd::Delete { name, stack } => {
+            let deleted: Vec<String> =
+                client.call(Call::NoteDelete(NoteDeleteParams { name, stack }))?;
+            if json {
+                print_json(&deleted)?;
+            } else if deleted.is_empty() {
+                println!("deleted");
+            } else {
+                println!("deleted {}", deleted.join(", "));
+            }
+            None
+        }
+    };
+    if let Some(note) = changed {
+        if json {
+            print_json(&note)?;
+        } else {
+            println!("{}", note.name);
         }
     }
     Ok(ExitCode::SUCCESS)
