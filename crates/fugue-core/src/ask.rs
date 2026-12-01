@@ -8,6 +8,8 @@ use crate::terminal::Terminal;
 
 pub const DEFAULT_QUIET: Duration = Duration::from_millis(3_000);
 const ECHO_WAIT: Duration = Duration::from_millis(300);
+const ECHO_SETTLE: Duration = Duration::from_millis(100);
+const ECHO_SETTLE_LIMIT: Duration = Duration::from_millis(1_000);
 const ENTER_CONFIRM: Duration = Duration::from_millis(500);
 const ENTER_RETRIES: usize = 2;
 const POLL: Duration = Duration::from_millis(50);
@@ -31,7 +33,9 @@ pub async fn ask_terminal(
 
     let before = term.activity();
     term.write(&wrap_prompt(prompt, before.wants_bracketed_paste))?;
-    wait_for_output_after(&term, before.output_seq, ECHO_WAIT).await;
+    if wait_for_output_after(&term, before.output_seq, ECHO_WAIT).await {
+        wait_for_settle(&term).await;
+    }
 
     let submitted = submit(&term).await?;
     let (timed_out, exited) = wait_until_quiet(&term, submitted, &options).await;
@@ -83,6 +87,18 @@ async fn wait_for_output_after(term: &Terminal, seq: u64, limit: Duration) -> bo
     }
 }
 
+// agents treat an enter that arrives on the heels of typed text as part of a paste, so let the echo finish first
+async fn wait_for_settle(term: &Terminal) {
+    let deadline = Instant::now() + ECHO_SETTLE_LIMIT;
+    while Instant::now() < deadline {
+        let activity = term.activity();
+        if !activity.is_running || activity.last_output.elapsed() >= ECHO_SETTLE {
+            return;
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
 async fn wait_until_quiet(
     term: &Terminal,
     submitted: Instant,
@@ -124,13 +140,20 @@ pub fn extract_answer(screen: &str, prompt: &str) -> String {
             .map_or(0, |i| i + 1 + prompt.lines().count().saturating_sub(1))
     };
 
-    let body: Vec<&str> = lines
-        .get(start.min(lines.len())..)
-        .unwrap_or_default()
-        .iter()
-        .map(|line| line.trim_end())
-        .filter(|line| !is_decoration(line))
-        .collect();
+    let mut body: Vec<&str> = Vec::new();
+    for line in lines.get(start.min(lines.len())..).unwrap_or_default() {
+        let line = line.trim_end();
+        if is_decoration(line) {
+            if body.iter().any(|l| !l.is_empty()) {
+                break;
+            }
+            continue;
+        }
+        if line.is_empty() && body.last().is_some_and(|l| l.is_empty()) {
+            continue;
+        }
+        body.push(line);
+    }
     let end = body
         .iter()
         .rposition(|l| !l.is_empty())
@@ -173,9 +196,16 @@ mod tests {
     }
 
     #[test]
-    fn box_drawing_rules_are_dropped() {
-        let screen = "❯ who are you?\n● FUGUE\n────────────\n❯ \n────────────";
-        assert_eq!(extract_answer(screen, "who are you?"), "● FUGUE\n❯");
+    fn the_answer_ends_at_the_input_box() {
+        let screen =
+            "❯ who are you?\n● FUGUE\n\n✻ done\n\n\n\n────────────\n❯ \n────────────\n  footer";
+        assert_eq!(extract_answer(screen, "who are you?"), "● FUGUE\n\n✻ done");
+    }
+
+    #[test]
+    fn rules_before_the_answer_are_skipped() {
+        let screen = "> who are you?\n────\n\n  REVISOR\n\n────\n> ";
+        assert_eq!(extract_answer(screen, "who are you?"), "  REVISOR");
     }
 
     #[test]
