@@ -29,15 +29,20 @@ Where we deliberately do the same, differently, or better — and why.
 ## Open questions
 ```
 
-## Planned order
+## Specs
+
+| spec | status |
+|---|---|
+| [agent messaging: ask, check, send](agent-messaging.md) | draft |
+| [teams: conductor, recruit, connections, ensembles](teams.md) | draft |
+| [roles](roles.md) | draft |
+| [notes and stacks](notes.md) | draft |
+| [routines](routines.md) | draft |
+
+## Still to write
 
 1. Workspace & canvas (nodes, pan/zoom, persistence)
-2. Terminals (spawn, presets, resize, restore)
-3. Connections between terminals
-4. Ask / check between agents (incl. detecting when an agent is done)
-5. Notes (connected, chained, stacked)
-6. Recruit & roles
-7. Provider accounts & usage (declarative provider files)
-8. Isolated floors (git worktrees)
-9. Routines (scheduled prompts)
-10. Browser portals
+2. Terminals (presets, resize, restore)
+3. Provider accounts & usage (declarative provider files)
+4. Isolated floors (git worktrees)
+5. Browser portals
