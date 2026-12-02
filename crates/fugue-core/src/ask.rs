@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -30,25 +31,43 @@ pub async fn ask_terminal(
 ) -> Result<Answer> {
     let _turn = term.ask_lock().lock().await;
     let started = Instant::now();
-
-    let before = term.activity();
+    let deadline = options.timeout.map(|t| started + t);
     let mark = term.line_mark();
-    term.write(&wrap_prompt(prompt, before.wants_bracketed_paste))?;
-    if wait_for_output_after(&term, before.output_seq, ECHO_WAIT).await {
-        wait_for_settle(&term).await;
-    }
-
-    let submitted = submit(&term).await?;
-    let (timed_out, exited) = wait_until_quiet(&term, submitted, &options).await;
+    let exited = run_until(deadline, type_and_wait(&term, prompt, options.quiet))
+        .await
+        .transpose()?;
 
     Ok(Answer {
         name: term.name.clone(),
         answer: extract_answer(&term.text_since(mark), prompt),
         screen: term.screen(None).text,
         elapsed_ms: started.elapsed().as_millis() as u64,
-        timed_out,
-        exited,
+        timed_out: exited.is_none(),
+        exited: exited.unwrap_or(false),
     })
+}
+
+async fn run_until<F: Future>(deadline: Option<Instant>, work: F) -> Option<F::Output> {
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline.into(), work).await.ok(),
+        None => Some(work.await),
+    }
+}
+
+async fn type_and_wait(term: &Arc<Terminal>, prompt: &str, quiet: Duration) -> Result<bool> {
+    let before = term.activity();
+    type_into(term, wrap_prompt(prompt, before.wants_bracketed_paste)).await?;
+    if wait_for_output_after(term, before.output_seq, ECHO_WAIT).await {
+        wait_for_settle(term).await;
+    }
+    let submitted = submit(term).await?;
+    Ok(wait_until_quiet(term, submitted, quiet).await)
+}
+
+// a program that is not reading its input blocks the write, which must not hold an async worker
+async fn type_into(term: &Arc<Terminal>, data: Vec<u8>) -> Result<()> {
+    let term = Arc::clone(term);
+    tokio::task::spawn_blocking(move || term.write(&data)).await?
 }
 
 fn wrap_prompt(prompt: &str, bracketed: bool) -> Vec<u8> {
@@ -58,17 +77,17 @@ fn wrap_prompt(prompt: &str, bracketed: bool) -> Vec<u8> {
     [PASTE_START, prompt.as_bytes(), PASTE_END].concat()
 }
 
-async fn submit(term: &Terminal) -> Result<Instant> {
+async fn submit(term: &Arc<Terminal>) -> Result<Instant> {
     let mut sent_at = Instant::now();
     let mut seq = term.activity().output_seq;
-    term.write(ENTER)?;
+    type_into(term, ENTER.to_vec()).await?;
     for _ in 0..ENTER_RETRIES {
         if wait_for_output_after(term, seq, ENTER_CONFIRM).await {
             break;
         }
         seq = term.activity().output_seq;
         sent_at = Instant::now();
-        term.write(ENTER)?;
+        type_into(term, ENTER.to_vec()).await?;
     }
     Ok(sent_at)
 }
@@ -99,22 +118,14 @@ async fn wait_for_settle(term: &Terminal) {
     }
 }
 
-async fn wait_until_quiet(
-    term: &Terminal,
-    submitted: Instant,
-    options: &AskOptions,
-) -> (bool, bool) {
+async fn wait_until_quiet(term: &Terminal, submitted: Instant, quiet: Duration) -> bool {
     loop {
         let activity = term.activity();
         if !activity.is_running {
-            return (false, true);
+            return true;
         }
-        let quiet_since = activity.last_output.max(submitted);
-        if quiet_since.elapsed() >= options.quiet {
-            return (false, false);
-        }
-        if options.timeout.is_some_and(|t| submitted.elapsed() >= t) {
-            return (true, false);
+        if activity.last_output.max(submitted).elapsed() >= quiet {
+            return false;
         }
         tokio::time::sleep(POLL).await;
     }

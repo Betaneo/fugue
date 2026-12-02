@@ -602,6 +602,34 @@ async fn ask_keeps_the_start_of_an_answer_taller_than_the_screen() {
 }
 
 #[tokio::test]
+async fn ask_types_off_the_runtime_and_its_timeout_covers_a_stuck_write() {
+    let (dir, mut c) = start_daemon().await;
+    let script = "stty raw -echo; echo deaf; sleep 4";
+    spawn_info(&mut c, "Deaf", &["sh", "-c", script], dir.path()).await;
+    c.wait_for("Deaf", "deaf").await;
+    let mut probe = connect(&dir.path().join("run/fugue.sock")).await;
+
+    let prompt = "x".repeat(256 * 1024);
+    let started = Instant::now();
+    let (answer, hello_at) =
+        tokio::join!(c.call(ask_call("Deaf", &prompt, 300, Some(1_000))), async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            probe.call(Call::Hello).await.unwrap();
+            started.elapsed()
+        });
+    let answered_at = started.elapsed();
+    let answer: Answer = serde_json::from_value(answer.unwrap()).unwrap();
+    assert!(
+        hello_at < Duration::from_millis(1_500),
+        "other clients waited for the write: {hello_at:?}"
+    );
+    assert!(
+        answer.timed_out && answered_at < Duration::from_millis(2_500),
+        "the timeout did not cover the write: {answered_at:?}"
+    );
+}
+
+#[tokio::test]
 async fn ask_gives_up_at_its_timeout() {
     let (dir, mut c) = start_daemon().await;
     spawn_info(
