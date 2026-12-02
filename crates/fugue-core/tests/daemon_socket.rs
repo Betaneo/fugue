@@ -274,6 +274,26 @@ async fn second_daemon_on_same_socket_is_refused() {
 }
 
 #[tokio::test]
+async fn binding_keeps_an_existing_directory_and_locks_down_the_socket() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let dir = tempfile::tempdir().unwrap();
+    let shared = dir.path().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let _listener = server::bind(&shared.join("fugue.sock")).await.unwrap();
+    assert_eq!(mode(&shared), 0o755, "an existing directory keeps its mode");
+    assert_eq!(mode(&shared.join("fugue.sock")), 0o600);
+
+    let _listener = server::bind(&dir.path().join("fresh/fugue.sock"))
+        .await
+        .unwrap();
+    assert_eq!(mode(&dir.path().join("fresh")), 0o700);
+}
+
+#[tokio::test]
 async fn attach_streams_snapshot_then_live_output_then_exit() {
     let (dir, mut c) = start_daemon().await;
     let script = r#"echo ready; while read l; do echo "got:$l"; [ "$l" = bye ] && exit 3; done"#;
@@ -970,14 +990,16 @@ async fn a_restarted_daemon_brings_its_terminals_back() {
 struct Fugued(std::process::Child);
 
 impl Fugued {
-    fn start(data: &std::path::Path, sock: &std::path::Path) -> Self {
+    fn start(dir: &std::path::Path, sock: &str) -> Self {
+        let data = dir.join("data");
         let child = std::process::Command::new(env!("CARGO_BIN_EXE_fugued"))
+            .current_dir(dir)
             .arg("--data-dir")
-            .arg(data)
+            .arg(&data)
             .arg("--socket")
             .arg(sock)
             .env("SHELL", "/bin/sh")
-            .env("HOME", data)
+            .env("HOME", &data)
             .env("FUGUE_LOG", "warn")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -1034,7 +1056,7 @@ async fn a_second_daemon_on_the_same_data_refuses_before_restoring() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     let starts = dir.path().join("starts");
-    let _first = Fugued::start(&data, &dir.path().join("first.sock"));
+    let _first = Fugued::start(dir.path(), "first.sock");
     let mut c = connect(&dir.path().join("first.sock")).await;
     let script = format!("echo start >> {}; sleep 300", starts.display());
     spawn_info(&mut c, "Agent", &["sh", "-c", &script], dir.path()).await;
@@ -1044,7 +1066,7 @@ async fn a_second_daemon_on_the_same_data_refuses_before_restoring() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    let mut second = Fugued::start(&data, &dir.path().join("second.sock"));
+    let mut second = Fugued::start(dir.path(), "second.sock");
     let exit = second.wait_for_exit().await;
     let started = std::fs::read_to_string(&starts).unwrap();
     let (status, stderr) =
@@ -1066,7 +1088,7 @@ async fn a_daemon_that_cannot_bind_restores_nothing() {
     let data = dir.path().join("data");
     let sock = dir.path().join("fugue.sock");
     let rev: TerminalInfo = {
-        let _daemon = Fugued::start(&data, &sock);
+        let _daemon = Fugued::start(dir.path(), "fugue.sock");
         let mut c = connect(&sock).await;
         c.call(create_role("Reviewer", "review every diff"))
             .await
@@ -1087,7 +1109,7 @@ async fn a_daemon_that_cannot_bind_restores_nothing() {
     std::fs::write(&kept, "").unwrap();
 
     let _occupant = server::bind(&sock).await.unwrap();
-    let mut refused = Fugued::start(&data, &sock);
+    let mut refused = Fugued::start(dir.path(), "fugue.sock");
     let (status, stderr) = refused
         .wait_for_exit()
         .await
@@ -1095,6 +1117,14 @@ async fn a_daemon_that_cannot_bind_restores_nothing() {
     assert!(!status.success());
     assert!(stderr.contains("already listening"), "{stderr}");
     assert!(kept.exists(), "the saved agent was prepared for a relaunch");
+}
+
+#[tokio::test]
+async fn a_bare_socket_name_is_relative_to_the_working_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let _daemon = Fugued::start(dir.path(), "fugue.sock");
+    let mut c = connect(&dir.path().join("fugue.sock")).await;
+    c.call(Call::Hello).await.unwrap();
 }
 
 #[tokio::test]
