@@ -1,5 +1,6 @@
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
@@ -114,6 +115,7 @@ pub fn install(
     only_present: bool,
 ) -> Result<Vec<Outcome>> {
     let mut outcomes = Vec::new();
+    let mut writes = Vec::new();
     for &agent in agents {
         let dir = locations.config_dir(agent);
         if only_present && !dir.is_dir() {
@@ -124,20 +126,55 @@ pub fn install(
             continue;
         }
         let path = locations.target(agent);
+        let content = match agent {
+            Agent::Claude => claude_skill(),
+            _ => upsert_block(&read_if_present(&path)?, GUIDE),
+        };
+        writes.push((path, content));
+    }
+    for (path, content) in writes {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
-        let content = match agent {
-            Agent::Claude => claude_skill(),
-            _ => {
-                let existing = fs::read_to_string(&path).unwrap_or_default();
-                upsert_block(&existing, GUIDE)
-            }
-        };
-        fs::write(&path, content).with_context(|| format!("writing {}", path.display()))?;
+        write_atomically(&path, &content)?;
         outcomes.push(Outcome::Written(path));
     }
     Ok(outcomes)
+}
+
+// only a missing file counts as empty; one that cannot be read (not utf-8, say) holds the user's text
+fn read_if_present(path: &Path) -> Result<String> {
+    match fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        read => read.with_context(|| {
+            format!(
+                "cannot read {}; nothing was changed (fix or move the file, then retry)",
+                path.display()
+            )
+        }),
+    }
+}
+
+// written next to the real file and renamed over it, so a crash never leaves it half written and a symlink to it survives
+fn write_atomically(path: &Path, content: &str) -> Result<()> {
+    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut tmp = path.clone().into_os_string();
+    tmp.push(".fugue-tmp");
+    let tmp = PathBuf::from(tmp);
+    let mode = fs::metadata(&path).map(|m| m.permissions()).ok();
+    let written = (|| {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(content.as_bytes())?;
+        if let Some(mode) = mode {
+            file.set_permissions(mode)?;
+        }
+        file.sync_all()?;
+        fs::rename(&tmp, &path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written.with_context(|| format!("writing {}", path.display()))
 }
 
 pub fn uninstall(locations: &Locations, agents: &[Agent]) -> Result<Vec<Outcome>> {
@@ -153,14 +190,15 @@ pub fn uninstall(locations: &Locations, agents: &[Agent]) -> Result<Vec<Outcome>
             outcomes.push(Outcome::Removed(path));
             continue;
         }
-        let existing = fs::read_to_string(&path)?;
+        let existing =
+            fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
         let Some(rest) = remove_block(&existing) else {
             continue;
         };
         if rest.trim().is_empty() {
             fs::remove_file(&path)?;
         } else {
-            fs::write(&path, rest)?;
+            write_atomically(&path, &rest)?;
         }
         outcomes.push(Outcome::Removed(path));
     }
@@ -242,5 +280,44 @@ mod tests {
             "# personal\n"
         );
         assert!(!home.path().join(".claude/skills/fugue").exists());
+    }
+
+    #[test]
+    fn an_unreadable_file_aborts_the_install_and_changes_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir_all(home.path().join(".claude")).unwrap();
+        fs::create_dir_all(home.path().join(".codex")).unwrap();
+        let latin1 = b"# My rules\nAlways answer in Portugu\xeas.\n";
+        let agents_md = home.path().join(".codex/AGENTS.md");
+        fs::write(&agents_md, latin1).unwrap();
+
+        let err = install(&Locations::under(home.path()), ALL_AGENTS, true).unwrap_err();
+        assert!(
+            format!("{err:#}").contains(&*agents_md.to_string_lossy()),
+            "{err:#}"
+        );
+        assert_eq!(fs::read(&agents_md).unwrap(), latin1);
+        assert!(!home.path().join(".claude/skills").exists());
+    }
+
+    #[test]
+    fn updates_keep_the_file_mode_and_the_symlink_to_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir_all(home.path().join("dotfiles")).unwrap();
+        fs::create_dir_all(home.path().join(".codex")).unwrap();
+        let real = home.path().join("dotfiles/AGENTS.md");
+        fs::write(&real, "# mine\n").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o640)).unwrap();
+        let link = home.path().join(".codex/AGENTS.md");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        install(&Locations::under(home.path()), &[Agent::Codex], false).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert!(fs::read_to_string(&real).unwrap().contains(BEGIN));
+        assert_eq!(
+            fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
     }
 }

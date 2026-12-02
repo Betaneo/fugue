@@ -38,6 +38,8 @@ pub struct Daemon {
 
 type CallResult = Result<Value, ErrorBody>;
 
+const MAX_TERM_SIDE: u16 = 1_000;
+
 fn error_body(code: ErrorCode, message: impl Into<String>) -> ErrorBody {
     ErrorBody {
         code,
@@ -77,6 +79,21 @@ fn note_error(e: anyhow::Error) -> ErrorBody {
         ErrorCode::BadRequest
     };
     error_body(code, message)
+}
+
+// the screen allocates rows * cols cells up front, so a huge size could take the whole daemon down
+fn check_size(size: TermSize) -> Result<TermSize, ErrorBody> {
+    let fits = |n: u16| (1..=MAX_TERM_SIDE).contains(&n);
+    if fits(size.rows) && fits(size.cols) {
+        return Ok(size);
+    }
+    Err(error_body(
+        ErrorCode::BadRequest,
+        format!(
+            "size {}x{} is out of range; rows and columns go from 1 to {MAX_TERM_SIDE}",
+            size.rows, size.cols
+        ),
+    ))
 }
 
 fn require_conductor_if_agent(caller: Option<&Terminal>) -> Result<(), ErrorBody> {
@@ -120,14 +137,13 @@ impl Daemon {
             }
         };
 
+        // a terminal that is not launched now (its directory is missing, say) keeps its record and connections for next time
+        let mut known: HashSet<String> = saved.iter().map(|t| t.record.id.clone()).collect();
         let mut restored = Vec::new();
         for terminal in saved {
             let record = terminal.record;
             if !record.cwd.is_dir() {
-                tracing::warn!(name = %record.name, cwd = %record.cwd.display(), "not restoring a terminal whose directory is gone");
-                if let Err(e) = self.store.lock().unwrap().mark_removed(&record.id) {
-                    tracing::warn!(error = %e, "could not persist terminal removal");
-                }
+                tracing::warn!(name = %record.name, cwd = %record.cwd.display(), "not restoring a terminal whose directory is missing; it comes back once the directory does");
                 continue;
             }
             let role = terminal.role.as_deref().and_then(|name| match self.roles.find(name) {
@@ -163,13 +179,16 @@ impl Daemon {
         if let Ok(stacks) = self.notes.stacks() {
             ids.extend(stacks.into_iter().map(|s| s.id));
         }
+        known.extend(ids.iter().cloned());
         let links = self.store.lock().unwrap().connections().unwrap_or_default();
         {
             let mut connections = self.connections.lock().unwrap();
             for (a, b) in links {
                 if ids.contains(&a) && ids.contains(&b) {
                     connections.insert((a, b));
-                } else if let Err(e) = self.store.lock().unwrap().delete_connection(&a, &b) {
+                } else if !(known.contains(&a) && known.contains(&b))
+                    && let Err(e) = self.store.lock().unwrap().delete_connection(&a, &b)
+                {
                     tracing::warn!(error = %e, "could not drop a stale connection");
                 }
             }
@@ -250,14 +269,8 @@ impl Daemon {
                 self.kill(&term)
             }
             Call::Resize(ResizeParams { target, size }) => {
-                if size.rows == 0 || size.cols == 0 {
-                    return Err(error_body(
-                        ErrorCode::BadRequest,
-                        "size must be at least 1x1",
-                    ));
-                }
-                self.find_terminal(&target)?
-                    .resize(size)
+                self.reach(caller, &target)?
+                    .resize(check_size(size)?)
                     .map_err(|e| error_body(ErrorCode::Io, e.to_string()))?;
                 Ok(Value::Null)
             }
@@ -923,6 +936,7 @@ impl Daemon {
                 "terminal name must not be empty",
             ));
         }
+        let size = p.size.map(check_size).transpose()?.unwrap_or_default();
         let cwd = match p.cwd.map(expand_home) {
             Some(dir) if dir.is_dir() => dir,
             Some(dir) => {
@@ -945,14 +959,7 @@ impl Daemon {
             .role
             .map(|name| self.roles.find(&name).map_err(role_error))
             .transpose()?;
-        let term = self.launch(
-            id,
-            name,
-            p.command,
-            cwd,
-            p.size.unwrap_or_default(),
-            role.as_ref(),
-        )?;
+        let term = self.launch(id, name, p.command, cwd, size, role.as_ref())?;
 
         if let Err(e) = self.store.lock().unwrap().insert_terminal(&TerminalRecord {
             id: term.id.clone(),
