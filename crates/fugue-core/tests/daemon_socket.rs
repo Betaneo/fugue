@@ -418,6 +418,52 @@ async fn resize_changes_the_screen_size() {
     assert!(zero.is_err());
 }
 
+#[tokio::test]
+async fn sizes_are_capped_and_agents_resize_only_what_they_reach() {
+    let (dir, mut c) = start_daemon().await;
+    let a = spawn_info(&mut c, "A", &["sleep", "30"], dir.path()).await;
+    spawn_info(&mut c, "B", &["sleep", "30"], dir.path()).await;
+    let resize = |target: &str, rows, cols| {
+        Call::Resize(ResizeParams {
+            target: target.into(),
+            size: TermSize { rows, cols },
+        })
+    };
+
+    for (rows, cols) in [(1_001, 80), (24, 1_001)] {
+        let too_big = c.call(resize("B", rows, cols)).await.unwrap_err();
+        assert!(too_big.contains("1000"), "{too_big}");
+    }
+    let too_big = c
+        .call(Call::Spawn(SpawnParams {
+            name: "Wide".into(),
+            command: vec!["sleep".into(), "30".into()],
+            cwd: Some(dir.path().to_path_buf()),
+            size: Some(TermSize {
+                rows: 24,
+                cols: 1_001,
+            }),
+            role: None,
+        }))
+        .await
+        .unwrap_err();
+    assert!(too_big.contains("1000"), "{too_big}");
+
+    let refused = c
+        .call_as(Some(&a.id), resize("B", 30, 90))
+        .await
+        .unwrap_err();
+    assert!(refused.contains("no connection to `B`"), "{refused}");
+    c.call_as(Some(&a.id), resize("A", 30, 90)).await.unwrap();
+    c.call(Call::Connect(Link {
+        a: "A".into(),
+        b: "B".into(),
+    }))
+    .await
+    .unwrap();
+    c.call_as(Some(&a.id), resize("B", 30, 90)).await.unwrap();
+}
+
 async fn spawn_info(c: &mut Conn, name: &str, cmd: &[&str], cwd: &std::path::Path) -> TerminalInfo {
     serde_json::from_value(c.call(spawn_call(name, cmd, cwd)).await.unwrap()).unwrap()
 }
