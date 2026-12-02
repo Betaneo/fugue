@@ -28,6 +28,8 @@ Rules:
 
 - If `ask` exits with code 2 the agent is still working. Do **not** send the
   prompt again; run `fugue check NAME` later.
+- If `ask` exits with code 3 the other terminal exited while answering; what
+  it printed is all you get.
 - For long tasks, ask the other agent to report back with
   `fugue ask YOUR_NAME "result"` instead of waiting on your own ask.
 - Never ask yourself, and never edit files another agent is changing.
