@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -39,6 +40,8 @@ pub struct StackMeta {
 pub struct NoteBook {
     dir: PathBuf,
     stacks_dir: PathBuf,
+    // requests run in parallel; every read-modify-write of notes and stacks holds this
+    mutations: Mutex<()>,
 }
 
 fn now() -> u64 {
@@ -99,7 +102,17 @@ impl NoteBook {
         let stacks_dir = dir.join("stacks");
         fs::create_dir_all(&stacks_dir)
             .with_context(|| format!("creating {}", stacks_dir.display()))?;
-        Ok(Self { dir, stacks_dir })
+        Ok(Self {
+            dir,
+            stacks_dir,
+            mutations: Mutex::new(()),
+        })
+    }
+
+    fn lock_mutations(&self) -> MutexGuard<'_, ()> {
+        self.mutations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn meta_path(&self, id: &str) -> PathBuf {
@@ -307,6 +320,7 @@ impl NoteBook {
         stack: Option<&str>,
         by: Option<&str>,
     ) -> Result<NoteMeta> {
+        let _mutating = self.lock_mutations();
         let color = color.unwrap_or(DEFAULT_COLOR);
         check_color(color)?;
         let stack_id = stack
@@ -343,6 +357,7 @@ impl NoteBook {
         stack: Option<&str>,
         by: Option<&str>,
     ) -> Result<NoteMeta> {
+        let _mutating = self.lock_mutations();
         check_import_extension(path)?;
         if !path.is_file() {
             bail!("`{}` is not a readable file", path.display());
@@ -392,10 +407,20 @@ impl NoteBook {
     }
 
     pub fn write(&self, name: &str, content: &str, by: Option<&str>) -> Result<NoteMeta> {
-        let mut meta = self.find(name)?;
+        let _mutating = self.lock_mutations();
+        let meta = self.find(name)?;
         if meta.locked {
             bail!("note is locked");
         }
+        self.replace_content(meta, content, by)
+    }
+
+    fn replace_content(
+        &self,
+        mut meta: NoteMeta,
+        content: &str,
+        by: Option<&str>,
+    ) -> Result<NoteMeta> {
         if !meta.fixed_name {
             meta.name = self.unique_name(&first_line_slug(content), Some(&meta.id))?;
         }
@@ -413,12 +438,13 @@ impl NoteBook {
         all: bool,
         by: Option<&str>,
     ) -> Result<NoteMeta> {
+        let _mutating = self.lock_mutations();
         let meta = self.find(name)?;
         if meta.locked {
             bail!("note is locked");
         }
         let content = replace_text(&self.content(&meta)?, old, new, all)?;
-        self.write(&meta.id, &content, by)
+        self.replace_content(meta, &content, by)
     }
 
     pub fn style(
@@ -428,6 +454,7 @@ impl NoteBook {
         color: Option<&str>,
         locked: Option<bool>,
     ) -> Result<NoteMeta> {
+        let _mutating = self.lock_mutations();
         let mut meta = self.find(name)?;
         if let Some(color) = color {
             check_color(color)?;
@@ -449,6 +476,7 @@ impl NoteBook {
         name: &str,
         stack: Option<&str>,
     ) -> Result<(NoteMeta, StackMeta, Option<StackMeta>)> {
+        let _mutating = self.lock_mutations();
         let mut meta = self.find(name)?;
         let stack_name = stack
             .map(str::trim)
@@ -465,6 +493,7 @@ impl NoteBook {
     }
 
     pub fn unstack(&self, name: &str) -> Result<(NoteMeta, Option<StackMeta>)> {
+        let _mutating = self.lock_mutations();
         let mut meta = self.find(name)?;
         let Some(prev) = meta.stack_id.take() else {
             bail!("note `{}` is not in a stack", meta.name);
@@ -475,6 +504,7 @@ impl NoteBook {
     }
 
     pub fn delete(&self, name: &str) -> Result<(NoteMeta, Option<StackMeta>)> {
+        let _mutating = self.lock_mutations();
         let meta = self.find(name)?;
         if meta.linked_file.is_none() {
             let _ = fs::remove_file(self.text_path(&meta.id));
@@ -488,6 +518,7 @@ impl NoteBook {
     }
 
     pub fn delete_stack(&self, stack_name: &str) -> Result<(StackMeta, Vec<NoteMeta>)> {
+        let _mutating = self.lock_mutations();
         let stack = self.find_stack(stack_name)?;
         let members: Vec<NoteMeta> = self
             .list()?
@@ -576,6 +607,30 @@ mod tests {
                 .name,
             "todo-3"
         );
+    }
+
+    #[test]
+    fn concurrent_edits_and_creates_are_all_kept() {
+        let (_d, book) = book();
+        let items: Vec<String> = (0..16).map(|i| format!("- [ ] item{i:02}")).collect();
+        book.create(&items.join("\n"), Some("list"), None, None, None)
+            .unwrap();
+        std::thread::scope(|s| {
+            for i in 0..16 {
+                let book = &book;
+                s.spawn(move || {
+                    let (old, new) = (format!("- [ ] item{i:02}"), format!("- [x] item{i:02}"));
+                    book.edit("list", &old, &new, false, None).unwrap();
+                    book.create("same", Some("todo"), None, Some("sprint"), None)
+                        .unwrap();
+                });
+            }
+        });
+        let text = book.content(&book.find("list").unwrap()).unwrap();
+        assert_eq!(text.matches("[x]").count(), 16, "lost ticks:\n{text}");
+        let names: HashSet<String> = book.list().unwrap().into_iter().map(|n| n.name).collect();
+        assert_eq!(names.len(), 17, "duplicate names: {names:?}");
+        assert_eq!(book.stacks().unwrap().len(), 1);
     }
 
     #[test]
