@@ -1250,6 +1250,18 @@ async fn agents_reach_connected_and_chained_notes_and_respect_locks() {
         .unwrap_err();
     assert_eq!(locked_err, "note is locked");
 
+    let delete_err = c
+        .call_as(
+            Some(&a.id),
+            Call::NoteDelete(NoteDeleteParams {
+                name: Some("brief".into()),
+                stack: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(delete_err, "note is locked");
+
     let unlock_err = c
         .call_as(
             Some(&a.id),

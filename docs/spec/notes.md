@@ -28,7 +28,9 @@ checklist agents keep up to date, a handoff between two agents.
   stacked becomes connected to the stack.
 - `note delete NAME` and `note delete --stack STACK` remove notes; agents only
   do this when the person asks.
-- Locked notes can be read but not written.
+- Locked notes can be read but not written, renamed, moved into or out of a
+  stack, or deleted, by anyone; the person unlocks them first. Their colour
+  can still change. A stack holding a locked note cannot be deleted.
 - Agents can reach notes connected to them, and notes chained to those.
 
 ## Data
@@ -42,7 +44,8 @@ fixed.
 - `edit` with text that is not in the note: "text not found", exit 1.
 - `edit` with text found more than once: refused, listing the line numbers,
   unless `--all` is given.
-- Writing a locked note: "note is locked", exit 1.
+- Writing, renaming, stacking, unstacking or deleting a locked note: "note is
+  locked", exit 1. Deleting a stack that holds one also names the note.
 
 ## Fugue's take
 

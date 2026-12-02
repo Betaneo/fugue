@@ -166,6 +166,14 @@ impl NoteBook {
             .with_context(|| format!("no note named `{name_or_id}`"))
     }
 
+    fn find_unlocked(&self, name_or_id: &str) -> Result<NoteMeta> {
+        let meta = self.find(name_or_id)?;
+        if meta.locked {
+            bail!("note is locked");
+        }
+        Ok(meta)
+    }
+
     pub fn find_stack(&self, name_or_id: &str) -> Result<StackMeta> {
         self.stacks()?
             .into_iter()
@@ -408,10 +416,7 @@ impl NoteBook {
 
     pub fn write(&self, name: &str, content: &str, by: Option<&str>) -> Result<NoteMeta> {
         let _mutating = self.lock_mutations();
-        let meta = self.find(name)?;
-        if meta.locked {
-            bail!("note is locked");
-        }
+        let meta = self.find_unlocked(name)?;
         self.replace_content(meta, content, by)
     }
 
@@ -439,10 +444,7 @@ impl NoteBook {
         by: Option<&str>,
     ) -> Result<NoteMeta> {
         let _mutating = self.lock_mutations();
-        let meta = self.find(name)?;
-        if meta.locked {
-            bail!("note is locked");
-        }
+        let meta = self.find_unlocked(name)?;
         let content = replace_text(&self.content(&meta)?, old, new, all)?;
         self.replace_content(meta, &content, by)
     }
@@ -461,6 +463,9 @@ impl NoteBook {
             meta.color = color.to_owned();
         }
         if let Some(rename) = rename.map(str::trim).filter(|n| !n.is_empty()) {
+            if meta.locked && locked != Some(false) {
+                bail!("note is locked");
+            }
             meta.name = self.unique_name(rename, Some(&meta.id))?;
             meta.fixed_name = true;
         }
@@ -477,7 +482,7 @@ impl NoteBook {
         stack: Option<&str>,
     ) -> Result<(NoteMeta, StackMeta, Option<StackMeta>)> {
         let _mutating = self.lock_mutations();
-        let mut meta = self.find(name)?;
+        let mut meta = self.find_unlocked(name)?;
         let stack_name = stack
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -494,7 +499,7 @@ impl NoteBook {
 
     pub fn unstack(&self, name: &str) -> Result<(NoteMeta, Option<StackMeta>)> {
         let _mutating = self.lock_mutations();
-        let mut meta = self.find(name)?;
+        let mut meta = self.find_unlocked(name)?;
         let Some(prev) = meta.stack_id.take() else {
             bail!("note `{}` is not in a stack", meta.name);
         };
@@ -505,7 +510,7 @@ impl NoteBook {
 
     pub fn delete(&self, name: &str) -> Result<(NoteMeta, Option<StackMeta>)> {
         let _mutating = self.lock_mutations();
-        let meta = self.find(name)?;
+        let meta = self.find_unlocked(name)?;
         if meta.linked_file.is_none() {
             let _ = fs::remove_file(self.text_path(&meta.id));
         }
@@ -525,6 +530,12 @@ impl NoteBook {
             .into_iter()
             .filter(|n| n.stack_id.as_deref() == Some(stack.id.as_str()))
             .collect();
+        if let Some(locked) = members.iter().find(|n| n.locked) {
+            bail!(
+                "note is locked: `{}`; unlock it before deleting the stack",
+                locked.name
+            );
+        }
         for note in &members {
             if note.linked_file.is_none() {
                 let _ = fs::remove_file(self.text_path(&note.id));
@@ -672,6 +683,38 @@ mod tests {
             book.content(&book.find("spec").unwrap()).unwrap(),
             "updated"
         );
+    }
+
+    #[test]
+    fn locked_notes_cannot_be_renamed_moved_or_deleted() {
+        let (_d, book) = book();
+        book.create("keep me", Some("spec"), None, Some("sprint"), None)
+            .unwrap();
+        book.create("other", Some("other"), None, Some("sprint"), None)
+            .unwrap();
+        book.style("spec", None, None, Some(true)).unwrap();
+        let refusals = [
+            book.style("spec", Some("renamed"), None, None).map(drop),
+            book.stack("spec", Some("junk")).map(drop),
+            book.unstack("spec").map(drop),
+            book.delete("spec").map(drop),
+        ];
+        for refusal in refusals {
+            assert_eq!(refusal.unwrap_err().to_string(), "note is locked");
+        }
+        let whole_stack = book.delete_stack("sprint").unwrap_err().to_string();
+        assert!(
+            whole_stack.starts_with("note is locked: `spec`"),
+            "{whole_stack}"
+        );
+        assert_eq!(book.list().unwrap().len(), 2);
+        assert_eq!(book.stacks().unwrap().len(), 1);
+
+        book.style("spec", None, Some("blue"), None).unwrap();
+        let unlocked = book
+            .style("spec", Some("renamed"), None, Some(false))
+            .unwrap();
+        assert_eq!(unlocked.name, "renamed");
     }
 
     #[test]

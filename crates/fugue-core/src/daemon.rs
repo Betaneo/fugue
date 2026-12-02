@@ -71,7 +71,7 @@ fn note_error(e: anyhow::Error) -> ErrorBody {
     let message = format!("{e:#}");
     let code = if message.starts_with("no note named") || message.starts_with("no stack named") {
         ErrorCode::NotFound
-    } else if message == "note is locked" {
+    } else if message.starts_with("note is locked") {
         ErrorCode::Locked
     } else {
         ErrorCode::BadRequest
