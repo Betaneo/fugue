@@ -307,11 +307,11 @@ impl Terminal {
         }
     }
 
-    pub fn line_mark(&self) -> u64 {
+    pub fn line_mark(&self) -> Option<u64> {
         first_visible_line(&self.state.lock().unwrap().parser)
     }
 
-    pub fn text_since(&self, mark: u64) -> String {
+    pub fn text_since(&self, mark: Option<u64>) -> String {
         text_since(&mut self.state.lock().unwrap().parser, mark)
     }
 
@@ -366,16 +366,20 @@ impl Terminal {
     }
 }
 
-// lines are numbered from the first one the main screen ever showed, so a mark survives scrolling and the scrollback cap
-fn first_visible_line(parser: &vt100::Parser<DroppedRows>) -> u64 {
-    parser.callbacks().0 + parser.screen().scrollback_len() as u64
+// lines are numbered from the first one the main screen ever showed, so a mark survives scrolling and the scrollback cap;
+// on the alternate screen there is no mark, since the main screen's history has nothing to do with the program's answer
+fn first_visible_line(parser: &vt100::Parser<DroppedRows>) -> Option<u64> {
+    let screen = parser.screen();
+    (!screen.alternate_screen()).then(|| parser.callbacks().0 + screen.scrollback_len() as u64)
 }
 
-fn text_since(parser: &mut vt100::Parser<DroppedRows>, mark: u64) -> String {
+fn text_since(parser: &mut vt100::Parser<DroppedRows>, mark: Option<u64>) -> String {
     let dropped = parser.callbacks().0;
     let screen = parser.screen_mut();
     let kept = screen.scrollback_len();
-    let first = usize::try_from(mark.saturating_sub(dropped)).map_or(kept, |n| n.min(kept));
+    let first = mark
+        .and_then(|m| usize::try_from(m.saturating_sub(dropped)).ok())
+        .map_or(kept, |n| n.min(kept));
     let page = usize::from(screen.size().0.get());
     let mut text = String::new();
     let mut offset = kept - first;
@@ -435,7 +439,7 @@ mod tests {
     fn text_since_a_mark_is_bounded_by_the_scrollback_cap_and_survives_it() {
         let mut p = parser(3, 2);
         p.process(b"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8");
-        assert_eq!(text_since(&mut p, 0), "4\n5\n6\n7\n8\n");
+        assert_eq!(text_since(&mut p, Some(0)), "4\n5\n6\n7\n8\n");
         let mark = first_visible_line(&p);
         p.process(b"\r\n9\r\n10");
         assert_eq!(text_since(&mut p, mark), "6\n7\n8\n9\n10\n");
@@ -452,6 +456,15 @@ mod tests {
         assert_eq!(text_since(&mut p, mark), "old\na\nb\nc\nd\n");
         p.process(b"\x1b[?1049hfull");
         assert_eq!(text_since(&mut p, mark), "full\n\n");
+    }
+
+    #[test]
+    fn a_mark_taken_on_the_alternate_screen_reads_only_the_visible_screen() {
+        let mut p = parser(3, 100);
+        p.process(b"old\r\nhistory\r\nlines\r\nmore\r\n\x1b[?1049hfull");
+        let mark = first_visible_line(&p);
+        p.process(b"\x1b[?1049lback\r\nanswer");
+        assert_eq!(text_since(&mut p, mark), "more\nback\nanswer\n");
     }
 
     #[test]
