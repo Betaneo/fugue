@@ -45,6 +45,7 @@ Notes are shared markdown cards on the canvas (briefs, checklists, handoffs). Yo
 - `fugue note import FILE [--copy]` — link a `.md`/`.txt` file (editing edits the file) or copy it in.
 - `fugue note stack NAME [STACK]` / `fugue note unstack NAME` — group notes into a stack or free one.
 - `fugue note delete NAME` / `fugue note delete --stack STACK` — remove notes (only when the person asks).
+- Locked notes can be read and recoloured, nothing else: write, edit, rename, stack, unstack and delete are refused, and so is deleting their stack.
 
 ## Leading a team (conductor only)
 
