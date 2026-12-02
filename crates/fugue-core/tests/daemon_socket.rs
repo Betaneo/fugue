@@ -1105,6 +1105,40 @@ async fn a_restarted_daemon_brings_its_terminals_back() {
     c.wait_for("Rev", "role=Reviewer").await;
 }
 
+#[tokio::test]
+async fn a_terminal_whose_directory_is_missing_waits_for_it_with_its_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let mount = dir.path().join("mnt");
+    std::fs::create_dir_all(mount.join("project")).unwrap();
+    let names = |v: Value| {
+        let list: Vec<TerminalInfo> = serde_json::from_value(v).unwrap();
+        list.into_iter().map(|t| t.name).collect::<Vec<_>>()
+    };
+
+    let (first, mut c) = start_persistent(&dir, "first").await;
+    spawn_info(&mut c, "Lead", &["sleep", "300"], dir.path()).await;
+    spawn_info(&mut c, "Away", &["sleep", "300"], &mount.join("project")).await;
+    c.call(Call::Connect(Link {
+        a: "Lead".into(),
+        b: "Away".into(),
+    }))
+    .await
+    .unwrap();
+    first.shutdown();
+
+    std::fs::rename(&mount, dir.path().join("unmounted")).unwrap();
+    let (second, mut c) = start_persistent(&dir, "second").await;
+    assert_eq!(names(c.call(Call::List).await.unwrap()), ["Lead"]);
+    second.shutdown();
+
+    std::fs::rename(dir.path().join("unmounted"), &mount).unwrap();
+    let (_third, mut c) = start_persistent(&dir, "third").await;
+    assert_eq!(names(c.call(Call::List).await.unwrap()), ["Lead", "Away"]);
+    let links: Vec<Connection> =
+        serde_json::from_value(c.call(Call::Connections).await.unwrap()).unwrap();
+    assert_eq!(links.len(), 1, "the connection waited too");
+}
+
 struct Fugued(std::process::Child);
 
 impl Fugued {

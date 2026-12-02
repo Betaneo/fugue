@@ -137,14 +137,13 @@ impl Daemon {
             }
         };
 
+        // a terminal that is not launched now (its directory is missing, say) keeps its record and connections for next time
+        let mut known: HashSet<String> = saved.iter().map(|t| t.record.id.clone()).collect();
         let mut restored = Vec::new();
         for terminal in saved {
             let record = terminal.record;
             if !record.cwd.is_dir() {
-                tracing::warn!(name = %record.name, cwd = %record.cwd.display(), "not restoring a terminal whose directory is gone");
-                if let Err(e) = self.store.lock().unwrap().mark_removed(&record.id) {
-                    tracing::warn!(error = %e, "could not persist terminal removal");
-                }
+                tracing::warn!(name = %record.name, cwd = %record.cwd.display(), "not restoring a terminal whose directory is missing; it comes back once the directory does");
                 continue;
             }
             let role = terminal.role.as_deref().and_then(|name| match self.roles.find(name) {
@@ -180,13 +179,16 @@ impl Daemon {
         if let Ok(stacks) = self.notes.stacks() {
             ids.extend(stacks.into_iter().map(|s| s.id));
         }
+        known.extend(ids.iter().cloned());
         let links = self.store.lock().unwrap().connections().unwrap_or_default();
         {
             let mut connections = self.connections.lock().unwrap();
             for (a, b) in links {
                 if ids.contains(&a) && ids.contains(&b) {
                     connections.insert((a, b));
-                } else if let Err(e) = self.store.lock().unwrap().delete_connection(&a, &b) {
+                } else if !(known.contains(&a) && known.contains(&b))
+                    && let Err(e) = self.store.lock().unwrap().delete_connection(&a, &b)
+                {
                     tracing::warn!(error = %e, "could not drop a stale connection");
                 }
             }
