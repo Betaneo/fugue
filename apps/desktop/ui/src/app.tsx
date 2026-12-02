@@ -475,6 +475,7 @@ export function App() {
         {
           label: "rename…",
           icon: () => <PencilIcon size={14} />,
+          disabled: note.locked,
           action: () =>
             setTextPrompt({
               label: "rename note",
@@ -504,12 +505,14 @@ export function App() {
         {
           label: "stack into",
           icon: () => <LayersIcon size={14} />,
+          disabled: note.locked,
           items: stackEntries,
         },
         ...(note.stack_id
           ? [
               {
                 label: "unstack",
+                disabled: note.locked,
                 action: () => runAndSync(() => daemon.noteUnstack(note.id)),
               } as MenuEntry,
             ]
@@ -520,6 +523,7 @@ export function App() {
           label: "delete note",
           icon: () => <Trash2Icon size={14} />,
           danger: true,
+          disabled: note.locked,
           action: () => deleteNote(note.id),
         },
       ],
@@ -541,6 +545,7 @@ export function App() {
           ? [
               {
                 label: `unstack "${activeNote.name}"`,
+                disabled: activeNote.locked,
                 action: () => runAndSync(() => daemon.noteUnstack(activeNote.id)),
               } as MenuEntry,
             ]
@@ -552,6 +557,7 @@ export function App() {
           label: "delete stack",
           icon: () => <Trash2Icon size={14} />,
           danger: true,
+          disabled: s.note_ids.some((id) => notes[id]?.locked),
           action: () => deleteStack(s.id),
         },
       ],
