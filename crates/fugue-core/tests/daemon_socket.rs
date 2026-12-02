@@ -1278,6 +1278,57 @@ async fn agents_reach_connected_and_chained_notes_and_respect_locks() {
 }
 
 #[tokio::test]
+async fn agents_only_file_notes_into_stacks_they_reach_or_create() {
+    let (dir, mut c) = start_daemon().await;
+    let agent = spawn_info(&mut c, "Bach", &["sleep", "300"], dir.path()).await;
+    let create = |name: &str, stack: Option<&str>| {
+        Call::NoteCreate(NoteCreateParams {
+            content: "text".into(),
+            name: Some(name.into()),
+            color: None,
+            stack: stack.map(Into::into),
+        })
+    };
+    let stack = |name: &str, stack: Option<&str>| {
+        Call::NoteStack(NoteStackParams {
+            name: name.into(),
+            stack: stack.map(Into::into),
+        })
+    };
+    c.call(create("secret", Some("private"))).await.unwrap();
+    c.call_as(Some(&agent.id), create("mine", None))
+        .await
+        .unwrap();
+    c.call_as(Some(&agent.id), create("private", None))
+        .await
+        .unwrap();
+
+    for denied in [
+        create("sneak", Some("private")),
+        stack("mine", Some("private")),
+        stack("private", None),
+    ] {
+        let err = c.call_as(Some(&agent.id), denied).await.unwrap_err();
+        assert_eq!(err, "no connection to stack `private`; connect to it first");
+    }
+
+    c.call_as(Some(&agent.id), stack("mine", Some("own")))
+        .await
+        .unwrap();
+    c.call_as(Some(&agent.id), create("more", Some("own")))
+        .await
+        .unwrap();
+    let peers: Peers =
+        serde_json::from_value(c.call_as(Some(&agent.id), Call::Peers).await.unwrap()).unwrap();
+    let names: Vec<&str> = peers.notes.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names, ["mine", "more", "private"]);
+
+    c.call(create("filed-by-person", Some("private")))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn stacking_rewires_connections_and_survives_restart() {
     let dir = tempfile::tempdir().unwrap();
     let (first, mut c) = start_persistent(&dir, "first").await;

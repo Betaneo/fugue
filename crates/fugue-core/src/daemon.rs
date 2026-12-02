@@ -361,6 +361,7 @@ impl Daemon {
                 color,
                 stack,
             }) => {
+                self.reach_stack_if_exists(caller, stack.as_deref())?;
                 let by = caller.map(|c| c.name.as_str()).unwrap_or("person");
                 let meta = self
                     .notes
@@ -385,6 +386,7 @@ impl Daemon {
                 color,
                 stack,
             }) => {
+                self.reach_stack_if_exists(caller, stack.as_deref())?;
                 let by = caller.map(|c| c.name.as_str()).unwrap_or("person");
                 let path = expand_home(path);
                 let meta = self
@@ -462,9 +464,13 @@ impl Daemon {
             }
             Call::NoteStack(NoteStackParams { name, stack }) => {
                 let meta = self.reach_note(caller, &name)?;
+                let stack = stack
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| meta.name.clone());
+                self.reach_stack_if_exists(caller, Some(&stack))?;
                 let (updated, target_stack, removed) = self
                     .notes
-                    .stack(&meta.id, stack.as_deref())
+                    .stack(&meta.id, Some(&stack))
                     .map_err(note_error)?;
                 self.rewire_connections(&updated.id, &target_stack.id);
                 if let Some(old_stack) = removed {
@@ -723,6 +729,19 @@ impl Daemon {
             }
         }
         Ok(stack)
+    }
+
+    fn reach_stack_if_exists(
+        &self,
+        caller: Option<&Terminal>,
+        stack: Option<&str>,
+    ) -> Result<(), ErrorBody> {
+        match stack.map(str::trim) {
+            Some(name) if self.notes.find_stack(name).is_ok() => {
+                self.reach_stack(caller, name).map(drop)
+            }
+            _ => Ok(()),
+        }
     }
 
     fn rewire_connections(&self, from_id: &str, to_id: &str) {

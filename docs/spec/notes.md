@@ -32,6 +32,8 @@ checklist agents keep up to date, a handoff between two agents.
   stack, or deleted, by anyone; the person unlocks them first. Their colour
   can still change. A stack holding a locked note cannot be deleted.
 - Agents can reach notes connected to them, and notes chained to those.
+  They file notes (`create --stack`, `import --stack`, `stack`) only into a
+  stack they already reach, or a new one.
 
 ## Data
 
