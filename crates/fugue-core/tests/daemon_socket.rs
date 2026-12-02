@@ -28,7 +28,7 @@ impl Conn {
         self.call_as(None, call).await
     }
 
-    async fn call_as(&mut self, caller: Option<&str>, call: Call) -> Result<Value, String> {
+    async fn send_as(&mut self, caller: Option<&str>, call: Call) {
         self.id += 1;
         let mut line = serde_json::to_vec(&Request {
             id: self.id,
@@ -38,6 +38,10 @@ impl Conn {
         .unwrap();
         line.push(b'\n');
         self.w.write_all(&line).await.unwrap();
+    }
+
+    async fn call_as(&mut self, caller: Option<&str>, call: Call) -> Result<Value, String> {
+        self.send_as(caller, call).await;
         loop {
             match self.read_message().await {
                 ServerMessage::Event(event) => self.events.push_back(event),
@@ -626,6 +630,46 @@ async fn ask_types_off_the_runtime_and_its_timeout_covers_a_stuck_write() {
     assert!(
         answer.timed_out && answered_at < Duration::from_millis(2_500),
         "the timeout did not cover the write: {answered_at:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_ask_left_by_its_caller_keeps_the_turn_but_others_wait_only_until_their_timeout() {
+    let (dir, mut c) = start_daemon().await;
+    let script =
+        "for i in 1 2 3 4 5 6 7 8 9 10; do echo tick; sleep 0.3; done; echo done; sleep 300";
+    spawn_info(&mut c, "Ticker", &["sh", "-c", script], dir.path()).await;
+    c.wait_for("Ticker", "tick").await;
+    let mut first = connect(&dir.path().join("run/fugue.sock")).await;
+    first
+        .send_as(None, ask_call("Ticker", "first", 1_000, None))
+        .await;
+    c.wait_for("Ticker", "first").await;
+    drop(first);
+
+    let answer: Answer = serde_json::from_value(
+        c.call(ask_call("Ticker", "second", 300, Some(1_000)))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(answer.timed_out && answer.elapsed_ms < 2_000, "{answer:?}");
+    assert!(!answer.screen.contains("second"), "{answer:?}");
+
+    let answer: Answer = serde_json::from_value(
+        c.call(ask_call("Ticker", "third", 300, Some(9_000)))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!answer.timed_out, "{answer:?}");
+    let typed = answer
+        .screen
+        .find("third")
+        .expect("the third ask was typed");
+    assert!(
+        answer.screen.find("done").is_some_and(|done| done < typed),
+        "the third ask waited for the first one to finish: {answer:?}"
     );
 }
 

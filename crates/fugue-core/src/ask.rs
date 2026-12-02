@@ -29,13 +29,18 @@ pub async fn ask_terminal(
     prompt: &str,
     options: AskOptions,
 ) -> Result<Answer> {
-    let _turn = term.ask_lock().lock().await;
     let started = Instant::now();
     let deadline = options.timeout.map(|t| started + t);
-    let mark = term.line_mark();
-    let exited = run_until(deadline, type_and_wait(&term, prompt, options.quiet))
-        .await
-        .transpose()?;
+    let turn = run_until(deadline, term.ask_lock().lock()).await;
+    // without a turn nothing was typed, so there is no mark and the answer is read off the screen
+    let mark = turn.as_ref().and_then(|_| term.line_mark());
+    let exited = if turn.is_some() {
+        run_until(deadline, type_and_wait(&term, prompt, options.quiet))
+            .await
+            .transpose()?
+    } else {
+        None
+    };
 
     Ok(Answer {
         name: term.name.clone(),
