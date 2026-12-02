@@ -20,6 +20,10 @@ pub fn slugify(text: &str) -> String {
     let mut slug = String::new();
     let mut pending_dash = false;
     for c in text.chars().flat_map(char::to_lowercase) {
+        // decomposed (nfd) text, as in macos file names, carries accents as combining marks
+        if ('\u{300}'..='\u{36f}').contains(&c) {
+            continue;
+        }
         let c = fold_accent(c).unwrap_or(c);
         if c.is_ascii_alphanumeric() {
             if pending_dash && !slug.is_empty() {
@@ -62,6 +66,15 @@ mod tests {
             "plano-fase-2-revisao"
         );
         assert_eq!(slugify("Ação & Coração"), "acao-coracao");
+    }
+
+    #[test]
+    fn decomposed_accents_slug_like_composed_ones() {
+        assert_eq!(slugify("Revisa\u{303}o final"), "revisao-final");
+        assert_eq!(
+            slugify("Ac\u{327}a\u{303}o Corac\u{327}a\u{303}o"),
+            slugify("Ação Coração")
+        );
     }
 
     #[test]

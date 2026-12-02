@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, fchown};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -39,6 +42,8 @@ pub struct StackMeta {
 pub struct NoteBook {
     dir: PathBuf,
     stacks_dir: PathBuf,
+    // requests run in parallel; every read-modify-write of notes and stacks holds this
+    mutations: Mutex<()>,
 }
 
 fn now() -> u64 {
@@ -88,7 +93,21 @@ fn replace_text(text: &str, old: &str, new: &str, all: bool) -> Result<String> {
 fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("note");
     let tmp = path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
-    fs::write(&tmp, content).with_context(|| format!("writing {}", path.display()))?;
+    let old = fs::metadata(path).ok();
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(old.as_ref().map_or(0o666, |m| m.mode() & 0o777))
+        .open(&tmp)
+        .with_context(|| format!("writing {}", path.display()))?;
+    file.write_all(content)
+        .with_context(|| format!("writing {}", path.display()))?;
+    if let Some(old) = old {
+        // a linked file is the person's: keep its owner where allowed and its exact mode
+        let _ = fchown(&file, Some(old.uid()), Some(old.gid()));
+        file.set_permissions(old.permissions())
+            .with_context(|| format!("writing {}", path.display()))?;
+    }
     fs::rename(&tmp, path).with_context(|| format!("updating {}", path.display()))?;
     Ok(())
 }
@@ -99,7 +118,17 @@ impl NoteBook {
         let stacks_dir = dir.join("stacks");
         fs::create_dir_all(&stacks_dir)
             .with_context(|| format!("creating {}", stacks_dir.display()))?;
-        Ok(Self { dir, stacks_dir })
+        Ok(Self {
+            dir,
+            stacks_dir,
+            mutations: Mutex::new(()),
+        })
+    }
+
+    fn lock_mutations(&self) -> MutexGuard<'_, ()> {
+        self.mutations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn meta_path(&self, id: &str) -> PathBuf {
@@ -151,6 +180,14 @@ impl NoteBook {
             .into_iter()
             .find(|n| n.id == name_or_id || n.name == name_or_id)
             .with_context(|| format!("no note named `{name_or_id}`"))
+    }
+
+    fn find_unlocked(&self, name_or_id: &str) -> Result<NoteMeta> {
+        let meta = self.find(name_or_id)?;
+        if meta.locked {
+            bail!("note is locked");
+        }
+        Ok(meta)
     }
 
     pub fn find_stack(&self, name_or_id: &str) -> Result<StackMeta> {
@@ -307,6 +344,7 @@ impl NoteBook {
         stack: Option<&str>,
         by: Option<&str>,
     ) -> Result<NoteMeta> {
+        let _mutating = self.lock_mutations();
         let color = color.unwrap_or(DEFAULT_COLOR);
         check_color(color)?;
         let stack_id = stack
@@ -343,12 +381,13 @@ impl NoteBook {
         stack: Option<&str>,
         by: Option<&str>,
     ) -> Result<NoteMeta> {
-        check_import_extension(path)?;
+        let _mutating = self.lock_mutations();
         if !path.is_file() {
             bail!("`{}` is not a readable file", path.display());
         }
         let abs =
             fs::canonicalize(path).with_context(|| format!("resolving {}", path.display()))?;
+        check_import_extension(&abs)?;
         let content =
             fs::read_to_string(&abs).with_context(|| format!("reading {}", abs.display()))?;
         let color = color.unwrap_or(DEFAULT_COLOR);
@@ -392,10 +431,17 @@ impl NoteBook {
     }
 
     pub fn write(&self, name: &str, content: &str, by: Option<&str>) -> Result<NoteMeta> {
-        let mut meta = self.find(name)?;
-        if meta.locked {
-            bail!("note is locked");
-        }
+        let _mutating = self.lock_mutations();
+        let meta = self.find_unlocked(name)?;
+        self.replace_content(meta, content, by)
+    }
+
+    fn replace_content(
+        &self,
+        mut meta: NoteMeta,
+        content: &str,
+        by: Option<&str>,
+    ) -> Result<NoteMeta> {
         if !meta.fixed_name {
             meta.name = self.unique_name(&first_line_slug(content), Some(&meta.id))?;
         }
@@ -413,12 +459,10 @@ impl NoteBook {
         all: bool,
         by: Option<&str>,
     ) -> Result<NoteMeta> {
-        let meta = self.find(name)?;
-        if meta.locked {
-            bail!("note is locked");
-        }
+        let _mutating = self.lock_mutations();
+        let meta = self.find_unlocked(name)?;
         let content = replace_text(&self.content(&meta)?, old, new, all)?;
-        self.write(&meta.id, &content, by)
+        self.replace_content(meta, &content, by)
     }
 
     pub fn style(
@@ -428,12 +472,16 @@ impl NoteBook {
         color: Option<&str>,
         locked: Option<bool>,
     ) -> Result<NoteMeta> {
+        let _mutating = self.lock_mutations();
         let mut meta = self.find(name)?;
         if let Some(color) = color {
             check_color(color)?;
             meta.color = color.to_owned();
         }
         if let Some(rename) = rename.map(str::trim).filter(|n| !n.is_empty()) {
+            if meta.locked && locked != Some(false) {
+                bail!("note is locked");
+            }
             meta.name = self.unique_name(rename, Some(&meta.id))?;
             meta.fixed_name = true;
         }
@@ -449,7 +497,8 @@ impl NoteBook {
         name: &str,
         stack: Option<&str>,
     ) -> Result<(NoteMeta, StackMeta, Option<StackMeta>)> {
-        let mut meta = self.find(name)?;
+        let _mutating = self.lock_mutations();
+        let mut meta = self.find_unlocked(name)?;
         let stack_name = stack
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -465,7 +514,8 @@ impl NoteBook {
     }
 
     pub fn unstack(&self, name: &str) -> Result<(NoteMeta, Option<StackMeta>)> {
-        let mut meta = self.find(name)?;
+        let _mutating = self.lock_mutations();
+        let mut meta = self.find_unlocked(name)?;
         let Some(prev) = meta.stack_id.take() else {
             bail!("note `{}` is not in a stack", meta.name);
         };
@@ -475,7 +525,8 @@ impl NoteBook {
     }
 
     pub fn delete(&self, name: &str) -> Result<(NoteMeta, Option<StackMeta>)> {
-        let meta = self.find(name)?;
+        let _mutating = self.lock_mutations();
+        let meta = self.find_unlocked(name)?;
         if meta.linked_file.is_none() {
             let _ = fs::remove_file(self.text_path(&meta.id));
         }
@@ -488,12 +539,19 @@ impl NoteBook {
     }
 
     pub fn delete_stack(&self, stack_name: &str) -> Result<(StackMeta, Vec<NoteMeta>)> {
+        let _mutating = self.lock_mutations();
         let stack = self.find_stack(stack_name)?;
         let members: Vec<NoteMeta> = self
             .list()?
             .into_iter()
             .filter(|n| n.stack_id.as_deref() == Some(stack.id.as_str()))
             .collect();
+        if let Some(locked) = members.iter().find(|n| n.locked) {
+            bail!(
+                "note is locked: `{}`; unlock it before deleting the stack",
+                locked.name
+            );
+        }
         for note in &members {
             if note.linked_file.is_none() {
                 let _ = fs::remove_file(self.text_path(&note.id));
@@ -579,6 +637,30 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_edits_and_creates_are_all_kept() {
+        let (_d, book) = book();
+        let items: Vec<String> = (0..16).map(|i| format!("- [ ] item{i:02}")).collect();
+        book.create(&items.join("\n"), Some("list"), None, None, None)
+            .unwrap();
+        std::thread::scope(|s| {
+            for i in 0..16 {
+                let book = &book;
+                s.spawn(move || {
+                    let (old, new) = (format!("- [ ] item{i:02}"), format!("- [x] item{i:02}"));
+                    book.edit("list", &old, &new, false, None).unwrap();
+                    book.create("same", Some("todo"), None, Some("sprint"), None)
+                        .unwrap();
+                });
+            }
+        });
+        let text = book.content(&book.find("list").unwrap()).unwrap();
+        assert_eq!(text.matches("[x]").count(), 16, "lost ticks:\n{text}");
+        let names: HashSet<String> = book.list().unwrap().into_iter().map(|n| n.name).collect();
+        assert_eq!(names.len(), 17, "duplicate names: {names:?}");
+        assert_eq!(book.stacks().unwrap().len(), 1);
+    }
+
+    #[test]
     fn edits_replace_text_found_exactly_once_unless_all_is_set() {
         let (_d, book) = book();
         book.create("a\nb\na", Some("n"), None, None, None).unwrap();
@@ -620,6 +702,38 @@ mod tests {
     }
 
     #[test]
+    fn locked_notes_cannot_be_renamed_moved_or_deleted() {
+        let (_d, book) = book();
+        book.create("keep me", Some("spec"), None, Some("sprint"), None)
+            .unwrap();
+        book.create("other", Some("other"), None, Some("sprint"), None)
+            .unwrap();
+        book.style("spec", None, None, Some(true)).unwrap();
+        let refusals = [
+            book.style("spec", Some("renamed"), None, None).map(drop),
+            book.stack("spec", Some("junk")).map(drop),
+            book.unstack("spec").map(drop),
+            book.delete("spec").map(drop),
+        ];
+        for refusal in refusals {
+            assert_eq!(refusal.unwrap_err().to_string(), "note is locked");
+        }
+        let whole_stack = book.delete_stack("sprint").unwrap_err().to_string();
+        assert!(
+            whole_stack.starts_with("note is locked: `spec`"),
+            "{whole_stack}"
+        );
+        assert_eq!(book.list().unwrap().len(), 2);
+        assert_eq!(book.stacks().unwrap().len(), 1);
+
+        book.style("spec", None, Some("blue"), None).unwrap();
+        let unlocked = book
+            .style("spec", Some("renamed"), None, Some(false))
+            .unwrap();
+        assert_eq!(unlocked.name, "renamed");
+    }
+
+    #[test]
     fn importing_links_or_copies_and_deleting_linked_keeps_the_file() {
         let (dir, book) = book();
         let md = dir.path().join("brief.md");
@@ -648,6 +762,32 @@ mod tests {
         let bin = dir.path().join("data.bin");
         fs::write(&bin, "abc").unwrap();
         assert!(book.import(&bin, false, None, None, None, None).is_err());
+    }
+
+    #[test]
+    fn linked_files_keep_their_mode_and_are_judged_by_their_target() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let (dir, book) = book();
+        let file = dir.path().join("private.md");
+        fs::write(&file, "# Private\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        book.import(&file, false, None, None, None, None).unwrap();
+        book.write("private", "# Private\nmore\n", None).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "# Private\nmore\n");
+        let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "mode is now {mode:o}");
+
+        let (secret, disguised) = (dir.path().join("secret.conf"), dir.path().join("x.md"));
+        fs::write(&secret, "token").unwrap();
+        symlink(&secret, &disguised).unwrap();
+        let refused = book.import(&disguised, false, None, None, None, None);
+        assert!(refused.is_err(), "a .md symlink to another file was linked");
+
+        let alias = dir.path().join("alias.md");
+        symlink(&file, &alias).unwrap();
+        let linked = book.import(&alias, false, Some("alias"), None, None, None);
+        let resolved = fs::canonicalize(&file).unwrap();
+        assert_eq!(linked.unwrap().linked_file, Some(resolved));
     }
 
     #[test]
