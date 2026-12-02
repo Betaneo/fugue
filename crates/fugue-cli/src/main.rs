@@ -20,6 +20,7 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 
 const TIMED_OUT: u8 = 2;
+const TERMINAL_EXITED: u8 = 3;
 
 #[derive(Parser)]
 #[command(name = "fugue", version, about = "talk to the fugue daemon")]
@@ -51,7 +52,9 @@ enum Cmd {
         about = "list yourself and what you can reach (every terminal when run outside fugue)"
     )]
     List,
-    #[command(about = "ask a terminal something and wait until it is done")]
+    #[command(
+        about = "ask a terminal something and wait until it is done (exit 3 if it exits first)"
+    )]
     Ask {
         #[arg(required_unless_present = "batch", help = "terminal to ask")]
         target: Option<String>,
@@ -527,7 +530,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     }
                 );
                 if answer.exited {
-                    eprintln!("fugue: `{}` exited while answering", answer.name);
+                    eprintln!("fugue: terminal `{}` exited while answering", answer.name);
                 }
             }
             if answer.timed_out {
@@ -536,6 +539,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     answer.name, answer.name
                 );
                 return Ok(ExitCode::from(TIMED_OUT));
+            }
+            if answer.exited {
+                return Ok(ExitCode::from(TERMINAL_EXITED));
             }
         }
         Cmd::Check { target, lines } => {
