@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, fchown};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -91,7 +93,21 @@ fn replace_text(text: &str, old: &str, new: &str, all: bool) -> Result<String> {
 fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("note");
     let tmp = path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
-    fs::write(&tmp, content).with_context(|| format!("writing {}", path.display()))?;
+    let old = fs::metadata(path).ok();
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(old.as_ref().map_or(0o666, |m| m.mode() & 0o777))
+        .open(&tmp)
+        .with_context(|| format!("writing {}", path.display()))?;
+    file.write_all(content)
+        .with_context(|| format!("writing {}", path.display()))?;
+    if let Some(old) = old {
+        // a linked file is the person's: keep its owner where allowed and its exact mode
+        let _ = fchown(&file, Some(old.uid()), Some(old.gid()));
+        file.set_permissions(old.permissions())
+            .with_context(|| format!("writing {}", path.display()))?;
+    }
     fs::rename(&tmp, path).with_context(|| format!("updating {}", path.display()))?;
     Ok(())
 }
@@ -366,12 +382,12 @@ impl NoteBook {
         by: Option<&str>,
     ) -> Result<NoteMeta> {
         let _mutating = self.lock_mutations();
-        check_import_extension(path)?;
         if !path.is_file() {
             bail!("`{}` is not a readable file", path.display());
         }
         let abs =
             fs::canonicalize(path).with_context(|| format!("resolving {}", path.display()))?;
+        check_import_extension(&abs)?;
         let content =
             fs::read_to_string(&abs).with_context(|| format!("reading {}", abs.display()))?;
         let color = color.unwrap_or(DEFAULT_COLOR);
@@ -746,6 +762,32 @@ mod tests {
         let bin = dir.path().join("data.bin");
         fs::write(&bin, "abc").unwrap();
         assert!(book.import(&bin, false, None, None, None, None).is_err());
+    }
+
+    #[test]
+    fn linked_files_keep_their_mode_and_are_judged_by_their_target() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let (dir, book) = book();
+        let file = dir.path().join("private.md");
+        fs::write(&file, "# Private\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        book.import(&file, false, None, None, None, None).unwrap();
+        book.write("private", "# Private\nmore\n", None).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "# Private\nmore\n");
+        let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "mode is now {mode:o}");
+
+        let (secret, disguised) = (dir.path().join("secret.conf"), dir.path().join("x.md"));
+        fs::write(&secret, "token").unwrap();
+        symlink(&secret, &disguised).unwrap();
+        let refused = book.import(&disguised, false, None, None, None, None);
+        assert!(refused.is_err(), "a .md symlink to another file was linked");
+
+        let alias = dir.path().join("alias.md");
+        symlink(&file, &alias).unwrap();
+        let linked = book.import(&alias, false, Some("alias"), None, None, None);
+        let resolved = fs::canonicalize(&file).unwrap();
+        assert_eq!(linked.unwrap().linked_file, Some(resolved));
     }
 
     #[test]
