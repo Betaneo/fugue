@@ -88,4 +88,5 @@ Nothing new is stored. Asks are not persisted; the terminal's scrollback is.
 ## Open questions
 
 - Which providers expose a reliable "turn finished" signal, and how each one
-  is configured without touching the user's global settings.
+  is configured without touching the user's global settings: proposed in
+  [turn signals](turn-signals.md).

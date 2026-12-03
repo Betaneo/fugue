@@ -38,11 +38,12 @@ Where we deliberately do the same, differently, or better — and why.
 | [roles](roles.md) | implemented |
 | [notes and stacks](notes.md) | implemented |
 | [routines](routines.md) | draft |
+| [turn signals and prompt delivery](turn-signals.md) | draft |
+| [terminals: presets, resize, restore](terminals.md) | draft |
+| [floors: isolated working copies](floors.md) | draft |
+| [providers, accounts and usage](providers.md) | draft |
 
 ## Still to write
 
 1. Workspace & canvas (nodes, pan/zoom, persistence)
-2. Terminals (presets, resize, restore)
-3. Provider accounts & usage (declarative provider files)
-4. Isolated floors (git worktrees)
-5. Browser portals
+2. Browser portals
