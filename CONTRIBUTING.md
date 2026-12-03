@@ -12,6 +12,11 @@ every day; every feature is free.
   built. If you want to add or change behaviour, open an issue or a pull
   request that changes the spec first.
 - Small, focused pull requests are reviewed fastest.
+- Claude Code delegates Fugue changes to the project agent
+  [`fugue-engineer`](.claude/agents/fugue-engineer.md) (or ask for
+  `@agent-fugue-engineer`), which works spec → failing test → change → checks
+  → local commit. Codex reads `AGENTS.md` as is; Gemini CLI reads it through
+  the `GEMINI.md` link.
 
 ## Setting up
 
