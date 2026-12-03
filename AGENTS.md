@@ -108,11 +108,21 @@ git config core.hooksPath .githooks
 cargo fmt --all
 cargo clippy --all-targets -- -D warnings
 cargo test
+# ui changes, in apps/desktop:
+npm run typecheck && npm run format:check && npx vite build
 ```
 
-- every behaviour change ships with a test.
+- new or changed behaviour is written in its `docs/spec/` file first (template
+  and status table in `docs/spec/README.md`), in the same commit or before.
+- every behaviour change ships with a test that fails without the change.
 - errors returned to clients carry an `ErrorCode` and a message a person can
   act on.
 - changing the json wire shape is breaking: bump `PROTOCOL_VERSION` and update
-  the tests that pin it.
+  the tests that pin it. add fields with `#[serde(default)]` rather than
+  changing existing ones.
 - never edit an existing migration; add a new one.
+- no new dependency without a stated reason; prefer what the workspace already
+  uses.
+- to run `fugued` by hand, give it its own `--data-dir` and `--socket` in a
+  temp dir and stop it afterwards. inside a fugue terminal `FUGUE_SOCKET`
+  points at the live daemon.
