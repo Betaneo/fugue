@@ -15,8 +15,8 @@ every day; every feature is free.
 - Claude Code delegates Fugue changes to the project agent
   [`fugue-engineer`](.claude/agents/fugue-engineer.md) (or ask for
   `@agent-fugue-engineer`), which works spec → failing test → change → checks
-  → local commit. Codex reads `AGENTS.md` as is; point Gemini CLI at it with
-  the `context.fileName` setting.
+  → local commit. Codex reads `AGENTS.md` as is; Gemini CLI reads it through
+  the `GEMINI.md` link.
 
 ## Setting up
 
