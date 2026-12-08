@@ -56,10 +56,14 @@ Nothing new is stored. Asks are not persisted; the terminal's scrollback is.
 
 - The agent is still busy when the caller's own timeout hits: the caller must
   not resend. `fugue check` shows progress; the original ask keeps waiting.
-- The target exits while being asked: ask returns the last screen and exits
-  non-zero with "terminal exited".
+- The target exits while being asked: ask prints what it has, says the
+  terminal exited, and exits 3 (2 means a timeout).
 - Two callers ask the same terminal at once: the second waits for the first
   (asks to one terminal are serialised).
+- The answer is taller than the terminal: ask reads it back from the
+  scrollback, which keeps 5,000 lines; beyond that only the last 5,000 lines
+  and the screen are returned. Programs on the alternate screen keep no
+  scrollback, so their answer is what the screen shows.
 - Long tasks: the caller tells the agent to report back with
   `fugue ask CALLER "result"` instead of waiting on the first ask.
 
@@ -72,7 +76,8 @@ Nothing new is stored. Asks are not persisted; the terminal's scrollback is.
   provider, default 3 s; the reference behaviour we measured was about 5 s.
 - **Answer, not screen.** Ask prints only what the terminal produced after the
   prompt was submitted, with ANSI stripped. `--screen` prints the full visible
-  screen instead; `--json` prints `{name, output, screen, elapsed_ms}`.
+  screen instead; `--json` prints
+  `{name, answer, screen, elapsed_ms, timed_out, exited}`.
 - **Enter is confirmed, not repeated blindly.** After the text, ask waits for
   the echo, presses Enter once, and presses it again only if the terminal shows
   no activity within 500 ms (up to two retries). Shells don't get stray empty

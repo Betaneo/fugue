@@ -1,10 +1,13 @@
-use std::path::PathBuf;
+use std::fs::{File, TryLockError};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use fugue_core::{
     Daemon, DaemonConfig, notes::NoteBook, roles::RoleBook, server, shell, store::Store,
 };
+
+const LOCK_FILE: &str = "fugued.lock";
 
 struct Args {
     socket: PathBuf,
@@ -44,6 +47,7 @@ async fn main() -> Result<()> {
         .init();
 
     let args = parse_args()?;
+    let _lock = lock_data_dir(&args.data_dir)?;
     let store = Store::open(&args.data_dir.join("state.db"))?;
     let cli_dir = std::env::current_exe()
         .ok()
@@ -55,13 +59,12 @@ async fn main() -> Result<()> {
         cli_dir,
         shell: shell::user_shell(),
     };
+    let listener = server::bind(&args.socket).await?;
     let daemon = Arc::new(Daemon::new(config, store, roles, notes));
     let restored = daemon.restore();
     if restored > 0 {
         tracing::info!(count = restored, "restored terminals");
     }
-
-    let listener = server::bind(&args.socket).await?;
     tracing::info!(socket = %args.socket.display(), data = %args.data_dir.display(), "fugued listening");
 
     tokio::select! {
@@ -71,6 +74,28 @@ async fn main() -> Result<()> {
     daemon.shutdown();
     let _ = std::fs::remove_file(&args.socket);
     Ok(())
+}
+
+// held until exit: a second daemon on the same data would relaunch every saved agent
+fn lock_data_dir(dir: &Path) -> Result<File> {
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let path = dir.join(LOCK_FILE);
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => bail!(
+            "another fugued is already using {}; stop it first or pass a different --data-dir",
+            dir.display()
+        ),
+        Err(TryLockError::Error(e)) => {
+            Err(e).with_context(|| format!("locking {}", path.display()))
+        }
+    }
 }
 
 async fn wait_for_shutdown() {

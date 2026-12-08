@@ -25,13 +25,12 @@ const OUTBOX: usize = 256;
 const FULL_RESET: &[u8] = b"\x1bc";
 
 pub async fn bind(path: &Path) -> Result<UnixListener> {
-    if let Some(dir) = path.parent() {
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(dir)
             .with_context(|| format!("creating {}", dir.display()))?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
     if path.exists() {
         if UnixStream::connect(path).await.is_ok() {
@@ -39,7 +38,11 @@ pub async fn bind(path: &Path) -> Result<UnixListener> {
         }
         std::fs::remove_file(path).with_context(|| format!("removing stale {}", path.display()))?;
     }
-    UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))
+    let listener =
+        UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("restricting {} to its owner", path.display()))?;
+    Ok(listener)
 }
 
 pub async fn serve(listener: UnixListener, daemon: Arc<Daemon>) -> Result<()> {
